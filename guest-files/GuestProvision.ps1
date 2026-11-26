@@ -1067,6 +1067,7 @@ $state = @{
     domainJoin         = $null
     wingetApps         = @()
     hotpatchReady      = $null
+    passwordNeverExpires = @()
     completedUtc       = $null
     restartNeeded      = $false
     success            = $false
@@ -1168,6 +1169,21 @@ try {
             Write-Log "VBS turned on for Hotpatch - it runs after the restart" -Tag "Info"
         }
         catch { $state.hotpatchReady = "failed"; Write-Log "Hotpatch ready: $($_.Exception.Message)" -Tag "Error" }
+    }
+
+    # Password never expires: the provisioned local admin and the built-in Administrator
+    # (by RID - it may be renamed). The answer file cannot set this on either.
+    if ([bool]$manifest.passwordNeverExpires) {
+        try {
+            $state.passwordNeverExpires = @(Get-LocalUser | Where-Object {
+                    $_.Name -eq [string]$manifest.localUserName -or $_.SID.Value -like 'S-1-5-21-*-500'
+                } | ForEach-Object {
+                    Set-LocalUser -SID $_.SID -PasswordNeverExpires $true -ErrorAction Stop
+                    $_.Name
+                })
+            Write-Log "Password never expires: $($state.passwordNeverExpires -join ', ')" -Tag "Info"
+        }
+        catch { Write-Log "Password never expires: $($_.Exception.Message)" -Tag "Error" }
     }
 
     # Last: everything above must be finished before the join task can fire, because the

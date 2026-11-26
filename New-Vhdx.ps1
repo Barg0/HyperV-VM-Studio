@@ -11,7 +11,9 @@
     Server Manager auto-launch at logon (-SuppressServerManagerAtLogon, default
     off), or - on client editions only - the Getting Started / Windows Welcome
     Experience screen (-SuppressWelcomeExperience, default off) and the first
-    sign-in animation (-SuppressFirstSignInAnimation, default off). Client images
+    sign-in animation (-SuppressFirstSignInAnimation, default off), Windows
+    Spotlight (-DisableSpotlight, default off) and web suggestions in the search
+    box (-DisableSearchBoxSuggestions, default off). Client images
     keep Windows from turning BitLocker on by itself after OOBE
     (-PreventDeviceEncryption, default ON): a qualifying VM encrypts itself once OOBE
     finishes and arms for real at domain join, which pre-empts the policy that is
@@ -51,8 +53,7 @@
     Hyper-V the VM deactivates itself once it notices where it runs.
 
     The locale catalog (-Locale/-KeyboardLayout) comes from data\locales.json
-    when present - the generated all-locales catalog written by
-    toolbox\New-LocaleCatalog.ps1, whose top-level "default" names the preselected
+    when present - the generated all-locales catalog, whose top-level "default" names the preselected
     locale - and falls back to the hand-verified 14-locale in-script catalog when
     the file is missing or invalid. -UiLanguage is always Auto - there is
     no language-pack source to satisfy anything else. A Hyper-V gold carries no
@@ -159,17 +160,27 @@ param (
     [Parameter(HelpMessage = "On Server editions, bake a machine-wide policy suppressing Server Manager auto-launch at logon. No effect on client images. Default off.")]
     [bool]$SuppressServerManagerAtLogon = $false,
 
-    [Parameter(HelpMessage = "On client editions, bake a machine-wide policy suppressing the Getting Started / Windows Welcome Experience screen at logon. No effect on Server images. Default off.")]
+    [Parameter(HelpMessage = "On client editions, bake the user policy suppressing the Getting Started / Windows Welcome Experience screen at logon into the Default user's profile. Enterprise and Education only - Pro ignores it. No effect on Server images. Default off.")]
     [bool]$SuppressWelcomeExperience = $false,
 
     [Parameter(HelpMessage = "On client editions, bake a machine-wide policy disabling the first sign-in animation ('Hi / We're getting things ready') so the first logon lands straight on the desktop. No effect on Server images. Default off.")]
     [bool]$SuppressFirstSignInAnimation = $false,
+
+    [Parameter(HelpMessage = "On client editions, bake the user policy DisableWindowsSpotlightFeatures into the Default user's profile: no Spotlight lock screen images, tips, consumer suggestions or welcome experience. Enterprise and Education only - Pro ignores it. No effect on Server images. Default off.")]
+    [bool]$DisableSpotlight = $false,
+
+    [Parameter(HelpMessage = "On client editions, bake the policy DisableSearchBoxSuggestions: Start menu search shows local results only - no web results or suggestions. No effect on Server images. Default off.")]
+    [bool]$DisableSearchBoxSuggestions = $false,
 
     [Parameter(HelpMessage = "Bake the BlockUserInputMethodsForSignIn policy (STIG WN12-CC-000048): pin the sign-in screen to the baked keyboard and stop per-user input methods (fr-FR etc.) from appearing there. Applies to client and server. Default off.")]
     [bool]$BlockSignInInputMethods = $false,
 
     [Parameter(HelpMessage = "Bake DisabledComponents 0x20 under Tcpip6\Parameters: Windows prefers IPv4 over IPv6 in its prefix policies, and IPv6 stays on - Microsoft's recommendation instead of turning IPv6 off. Applies to client and server. Default off.")]
     [bool]$PreferIPv4 = $false,
+
+    [Parameter(HelpMessage = "Harden the gold per its CIS Stand-alone Benchmark: 0 off, 1 Level 1, 2 Level 1 and 2. Windows Server 2022, Windows Server 2025 and Windows 11 Pro / Enterprise / Education, HyperV target; other images are baked without. Applied in the sysprep VM before generalize and again on every VM Build-Vms.ps1 makes from the gold. For machines that are not domain members. Default 0.")]
+    [ValidateSet(0, 1, 2)]
+    [int]$CisLevel = 0,
 
     [Parameter(HelpMessage = "On client editions, bake PreventDeviceEncryption so Windows does not turn BitLocker on by itself after OOBE. No effect on Server images. Default on: encryption is expected to be armed by policy after deployment, not by the image on its own.")]
     [bool]$PreventDeviceEncryption = $true,
@@ -1351,6 +1362,327 @@ function New-WindowsGoldManifest {
 }
 
 # ---------------------------[ Unattend Content ]---------------------------
+# ---------------------------[ CIS ]---------------------------
+# The Windows half of the CIS hardening: guest-files\cis\win is the engine (hv-cis.ps1) and
+# one rule table per benchmark. This script puts the bundle into the image and has the
+# sysprep VM apply and check it in audit mode, before generalize - everything but the
+# built-in accounts' new names survives generalize. Build-Vms.ps1 does the per-VM part.
+# Which gold image ids a benchmark covers, by prefix. Windows 11 Home is not covered.
+$script:CisWindowsBenchmarks = @(
+    [PSCustomObject]@{ Id = "w11sa";    Prefixes = @("w11-enterprise", "w11-education", "w11-pro") }
+    [PSCustomObject]@{ Id = "ws2025sa"; Prefixes = @("ws2025-") }
+    [PSCustomObject]@{ Id = "ws2022sa"; Prefixes = @("ws2022-") }
+)
+# Where the bundle lives in the guest. It stays in the gold: each VM runs it again.
+$script:CisGuestDirectory = "Windows\hv-cis"
+# The CIS part of the gold being baked right now, $null for a gold baked without.
+$script:CisBake = $null
+$script:CisSite = $null
+# The same for a Linux gold, set by its bake: benchmark, level, report, GRUB password.
+$script:LastBakeCis = $null
+$script:LastBakeGeneralizeScript = ""
+
+function Get-CisSite {
+    <#
+        The values a benchmark leaves to the site: the logon message, the names the built-in
+        Administrator and Guest get, the Linux banner and time servers. data\cis-site.json,
+        with these defaults for whatever it does not say. Throws on a value the engines
+        could not take.
+    #>
+    if ($null -ne $script:CisSite) { return $script:CisSite }
+
+    $site = [PSCustomObject]@{
+        LegalNoticeCaption = "Authorized use only"
+        LegalNoticeText    = "Authorized use only. Activity on this system is monitored and recorded."
+        AdminName          = "overseer"
+        GuestName          = "dweller"
+        Banner             = "Authorized use only. Activity on this system is monitored and recorded."
+        Ntp                = ""
+    }
+    $path = Join-Path -Path $PSScriptRoot -ChildPath "data\cis-site.json"
+    if (Test-Path -LiteralPath $path) {
+        $data = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($pair in @(
+                @("LegalNoticeCaption", $data.windows.legalNoticeCaption), @("LegalNoticeText", $data.windows.legalNoticeText),
+                @("AdminName", $data.windows.adminName), @("GuestName", $data.windows.guestName),
+                @("Banner", $data.linux.banner), @("Ntp", $data.linux.ntp))) {
+            if ($null -ne $pair[1]) { $site.($pair[0]) = ([string]$pair[1]).Trim() }
+        }
+    }
+
+    foreach ($text in @(@("legalNoticeCaption", $site.LegalNoticeCaption, 80), @("legalNoticeText", $site.LegalNoticeText, 2000), @("banner", $site.Banner, 2000))) {
+        if ([string]::IsNullOrWhiteSpace($text[1])) { throw "cis-site.json: $($text[0]) is empty - CIS asks for one" }
+        if ($text[1] -match "[\r\n\t]" -or $text[1].Length -gt $text[2]) { throw "cis-site.json: $($text[0]) must be one line of at most $($text[2]) characters" }
+    }
+    foreach ($name in @(@("adminName", $site.AdminName, "Administrator"), @("guestName", $site.GuestName, "Guest"))) {
+        if ($name[1] -notmatch '^[^"/\\\[\]:;|=,+*?<>@\x00-\x1f]{1,20}$' -or $name[1].EndsWith(".")) {
+            throw "cis-site.json: $($name[0]) must be 1 to 20 characters, none of `" / \ [ ] : ; | = , + * ? < > @, not ending in a dot"
+        }
+        if ($name[1] -eq $name[2]) { throw "cis-site.json: $($name[0]) may not stay '$($name[2])' - CIS asks to rename it" }
+    }
+    if ($site.AdminName -eq $site.GuestName) { throw "cis-site.json: adminName and guestName need two different names" }
+
+    $script:CisSite = $site
+    return $site
+}
+
+function New-CisWindowsBake {
+    # What a gold with this image id is hardened with, or $null when no benchmark covers it.
+    param(
+        [string]$ImageId,
+        [int]$Level,
+        [bool]$EnableRdp
+    )
+
+    $benchmark = $script:CisWindowsBenchmarks |
+        Where-Object { $prefixes = $_.Prefixes; @($prefixes | Where-Object { $ImageId.StartsWith($_) }).Count -gt 0 } |
+        Select-Object -First 1
+    if ($Level -lt 1 -or $null -eq $benchmark) { return $null }
+
+    # The deviations this bake declares on top of the benchmark's own exceptions.default.
+    # Windows 11 Level 2 denies Remote Desktop by policy and disables its three services;
+    # a gold that is asked for RDP keeps it, and says so in its report. The Server
+    # benchmarks have no such rule.
+    $exceptions = @()
+    if ($benchmark.Id -eq "w11sa" -and $Level -ge 2 -and $EnableRdp) {
+        foreach ($id in @("18.10.57.3.2.1", "5.20", "5.21", "5.22")) {
+            $exceptions += [PSCustomObject]@{
+                Id     = $id
+                Reason = "Remote Desktop chosen at bake: RDP stays on with Network Level Authentication, and the Remote Desktop services keep their Windows default."
+            }
+        }
+    }
+
+    return [PSCustomObject]@{
+        BenchmarkId = $benchmark.Id
+        Level       = $Level
+        Exceptions  = $exceptions
+        Site        = (Get-CisSite)
+        # The check's report (the JSON text), filled in once the sysprep VM is done.
+        Report      = ""
+    }
+}
+
+function Copy-CisBundleToImage {
+    # The engine, this benchmark's rules, the bake's exceptions and the site's values into
+    # the image, plus the one command the audit-mode answer file runs.
+    param([string]$OsRoot)
+
+    $bake = $script:CisBake
+    $source = Join-Path -Path $PSScriptRoot -ChildPath "guest-files\cis\win"
+    foreach ($needed in @((Join-Path -Path $source -ChildPath "hv-cis.ps1"), (Join-Path -Path $source -ChildPath "$($bake.BenchmarkId)\rules.tsv"),
+            (Join-Path -Path $PSScriptRoot -ChildPath "guest-files\CisFinal.ps1"))) {
+        if (-not (Test-Path -LiteralPath $needed)) { throw "CIS bundle file not found: '$needed'" }
+    }
+
+    $target = Join-Path -Path $OsRoot -ChildPath $script:CisGuestDirectory
+    New-Item -ItemType Directory -Path $target -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path -Path $source -ChildPath "hv-cis.ps1") -Destination $target -Force
+    Copy-Item -LiteralPath (Join-Path -Path $source -ChildPath $bake.BenchmarkId) -Destination $target -Recurse -Force
+    Copy-Item -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath "guest-files\CisFinal.ps1") -Destination $target -Force
+
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $exceptionLines = @($bake.Exceptions | ForEach-Object { "{0}`t{1}" -f $_.Id, ($_.Reason -replace "[\t\r\n]", " ") })
+    [System.IO.File]::WriteAllText((Join-Path -Path $target -ChildPath "exceptions"), (($exceptionLines + "") -join "`r`n"), $utf8NoBom)
+
+    # With a byte order mark: Windows PowerShell 5.1 in the guest then reads it as UTF-8.
+    $siteLines = @(
+        "LegalNoticeCaption`t$($bake.Site.LegalNoticeCaption)", "LegalNoticeText`t$($bake.Site.LegalNoticeText)",
+        "AdminName`t$($bake.Site.AdminName)", "GuestName`t$($bake.Site.GuestName)", "")
+    [System.IO.File]::WriteAllText((Join-Path -Path $target -ChildPath "site"), ($siteLines -join "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
+
+    # What Build-Vms.ps1 reads off the VM's disk to know this is a CIS image.
+    $goldInfo = [ordered]@{ benchmarkId = $bake.BenchmarkId; level = $bake.Level; adminName = $bake.Site.AdminName; guestName = $bake.Site.GuestName }
+    [System.IO.File]::WriteAllText((Join-Path -Path $target -ChildPath "gold.json"), ($goldInfo | ConvertTo-Json), $utf8NoBom)
+
+    # A file, not the command itself: an answer file's RunSynchronousCommand path is
+    # limited to 259 characters. Removed again when the report is read.
+    $guestDir = "C:\$($script:CisGuestDirectory)"
+    $engine = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File $guestDir\hv-cis.ps1"
+    $arguments = "-Benchmark $($bake.BenchmarkId) -Level $($bake.Level) -Exceptions $guestDir\exceptions"
+    $bakeCmd = @(
+        "@echo off",
+        "$engine fix $arguments > $guestDir\bake.log 2>&1",
+        "$engine check $arguments -Json $guestDir\report.json >> $guestDir\bake.log 2>&1",
+        "exit /b 0", "")
+    [System.IO.File]::WriteAllText((Join-Path -Path $target -ChildPath "bake.cmd"), ($bakeCmd -join "`r`n"), [System.Text.Encoding]::ASCII)
+
+    Write-Log "CIS bundle in the image: $($bake.BenchmarkId), Level $($bake.Level)$(if ($bake.Exceptions.Count) { ", $(Format-Count -Count $bake.Exceptions.Count -Noun 'exception') of this bake" })" -Tag "Run"
+}
+
+function Read-CisBakeResult {
+    <#
+        After the sysprep VM: the check's report off the disk into $script:CisBake.Report,
+        its result into the log. False when there is no report - a gold that was asked to
+        be hardened and cannot show that it was is not a gold.
+    #>
+    param([string]$VhdPath)
+
+    $mounted = $false
+    try {
+        $mountRoot = Get-MountedOsRoot -VhdPath $VhdPath
+        $mounted = $true
+        $guestDir = Join-Path -Path $mountRoot -ChildPath $script:CisGuestDirectory
+        $reportPath = Join-Path -Path $guestDir -ChildPath "report.json"
+        $bakeLog = Join-Path -Path $guestDir -ChildPath "bake.log"
+
+        if (Test-Path -LiteralPath $bakeLog) {
+            foreach ($line in @(Get-Content -LiteralPath $bakeLog -ErrorAction SilentlyContinue)) {
+                if ($line -match "\[ (error|warn) +\]") { Write-Log "CIS: $(($line -replace '^\s*[\d:]+\s*\[[^\]]+\]\s*', ''))" -Tag "Debug" }
+            }
+        }
+        if (-not (Test-Path -LiteralPath $reportPath)) {
+            $tail = @(Get-Content -LiteralPath $bakeLog -Tail 5 -ErrorAction SilentlyContinue) -join " | "
+            Write-Log "CIS: the sysprep VM left no report$(if ($tail) { " - its log ends: $tail" } else { ' and no log - the hardening never ran' })" -Tag "Error"
+            return $false
+        }
+
+        $script:CisBake.Report = Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8
+        $report = $script:CisBake.Report | ConvertFrom-Json
+        $counts = $report.counts
+        $summary = "CIS Level {0} ({1}): {2} pass, {3} fail, {4} review, {5} exception, {6} error" -f $script:CisBake.Level, $script:CisBake.BenchmarkId,
+            $counts.pass, $counts.fail, $counts.review, $counts.exception, $counts.error
+        $failed = @($report.results | Where-Object { $_.status -eq "fail" -or $_.status -eq "error" })
+        if ($failed.Count -gt 0) {
+            Write-Log $summary -Tag "Warn"
+            Write-Log "CIS not met: $(@($failed | ForEach-Object { $_.id }) -join ', ')" -Tag "Warn"
+        }
+        else {
+            Write-Log $summary -Tag "Ok"
+        }
+
+        # The bake's own leftovers; the report stays with the gold's sidecar, not in the image.
+        Remove-Item -LiteralPath (Join-Path -Path $guestDir -ChildPath "bake.cmd"), $bakeLog, $reportPath -Force -ErrorAction SilentlyContinue
+        return $true
+    }
+    catch {
+        Write-Log "CIS: could not read the report from '$VhdPath': $($_.Exception.Message)" -Tag "Error"
+        return $false
+    }
+    finally {
+        if ($mounted) { Dismount-VHD -Path $VhdPath -ErrorAction SilentlyContinue }
+    }
+}
+
+function Test-CisLinuxBenchmark {
+    # A Linux image has a benchmark when the bundle has a folder named for it.
+    param([string]$ImageId)
+    return (Test-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath "guest-files\cis\$ImageId\bench.conf"))
+}
+
+function New-CisLinuxSeedFolder {
+    <#
+        What a CIS bake carries on its seed disk beside cloud-init's own files: hv-cis\
+        (the engine, the rule files of this benchmark's families, its map, the level, the
+        exceptions and the site's values), the bake helper and the generalize script.
+        Everything with LF line endings, whatever the checkout did to them - bash reads
+        a CR as part of the command.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][object]$Entry,
+        [Parameter(Mandatory = $true)][int]$Level,
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [Parameter(Mandatory = $true)][string]$GeneralizeScript
+    )
+
+    $source = Join-Path -Path $PSScriptRoot -ChildPath "guest-files\cis"
+    $helper = Join-Path -Path $PSScriptRoot -ChildPath "guest-files\CisLinuxBake.sh"
+    $benchConf = Join-Path -Path $source -ChildPath "$($Entry.ImageId)\bench.conf"
+    foreach ($needed in @($benchConf, $helper, (Join-Path -Path $source -ChildPath "hv-cis"))) {
+        if (-not (Test-Path -LiteralPath $needed)) { throw "CIS bundle file not found: '$needed'" }
+    }
+
+    # bench.conf names the rule families (FAMILY="deb el") and, where several
+    # distributions share one benchmark text, the folder of the shared map (MAP="el9").
+    $conf = Get-Content -LiteralPath $benchConf -Raw
+    $families = @()
+    if ($conf -match '(?m)^FAMILY="([^"]+)"') { $families = @($Matches[1] -split '\s+' | Where-Object { $_ }) }
+    $folders = @([string]$Entry.ImageId) + $families
+    if ($conf -match '(?m)^MAP="([^"]+)"') { $folders += $Matches[1] }
+    if ($families.Count -eq 0) { throw "'$benchConf' names no FAMILY" }
+
+    if (Test-Path -LiteralPath $Directory) { Remove-Item -LiteralPath $Directory -Recurse -Force }
+    $bundle = Join-Path -Path $Directory -ChildPath "hv-cis"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $writeLf = {
+        param([string]$From, [string]$To)
+        New-Item -ItemType Directory -Path (Split-Path -Parent $To) -Force | Out-Null
+        [System.IO.File]::WriteAllText($To, ([System.IO.File]::ReadAllText($From) -replace "`r`n", "`n"), $utf8NoBom)
+    }
+
+    $files = @(Get-ChildItem -LiteralPath $source -File | Where-Object { $_.Name -ne "README.md" })
+    foreach ($folder in @("bake", "units") + $folders) {
+        $files += @(Get-ChildItem -LiteralPath (Join-Path -Path $source -ChildPath $folder) -File -Recurse)
+    }
+    foreach ($file in $files) {
+        & $writeLf $file.FullName (Join-Path -Path $bundle -ChildPath $file.FullName.Substring($source.Length).TrimStart('\', '/'))
+    }
+
+    $site = Get-CisSite
+    [System.IO.File]::WriteAllText((Join-Path -Path $bundle -ChildPath "level"), "$Level`n", $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path -Path $bundle -ChildPath "exceptions"), "", $utf8NoBom)
+    [System.IO.File]::WriteAllText((Join-Path -Path $bundle -ChildPath "site"), "Banner`t$($site.Banner)`nNtp`t$(@($site.Ntp -split '\s+' | Where-Object { $_ }) -join ' ')`n", $utf8NoBom)
+    & $writeLf $helper (Join-Path -Path $Directory -ChildPath "hv-cis-bake.sh")
+    [System.IO.File]::WriteAllText((Join-Path -Path $Directory -ChildPath "hv-cis-generalize.sh"), ($GeneralizeScript -replace "`r`n", "`n"), $utf8NoBom)
+
+    Write-Log "CIS bundle on the seed disk: $($Entry.ImageId), Level $Level, $(Format-Count -Count $files.Count -Noun 'file')" -Tag "Run"
+    return $Directory
+}
+
+function Read-CisLinuxSeedResult {
+    <#
+        After the second boot: what the guest put on the seed disk - the check's report
+        and, where the benchmark sets one, the GRUB password of this gold. Into
+        $script:LastBakeCis. False when there is no report.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$SeedPath,
+        [Parameter(Mandatory = $true)][object]$Entry,
+        [Parameter(Mandatory = $true)][int]$Level
+    )
+
+    $mounted = $false
+    try {
+        $disk = Mount-VHD -Path $SeedPath -Passthru -ErrorAction Stop
+        $mounted = $true
+        $partition = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.DriveLetter } | Select-Object -First 1
+        if (-not $partition) { throw "the seed volume got no drive letter" }
+        $root = "$($partition.DriveLetter):\"
+        $reportPath = Join-Path -Path $root -ChildPath "cis-report.json"
+        if (-not (Test-Path -LiteralPath $reportPath)) {
+            Write-Log "CIS: the bake left no report on the seed disk" -Tag "Error"
+            return $false
+        }
+        $reportText = Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8
+        $grubPath = Join-Path -Path $root -ChildPath "cis-grub-password"
+        $grub = ""
+        if (Test-Path -LiteralPath $grubPath) { $grub = ([string](Get-Content -LiteralPath $grubPath -Raw)).Trim() }
+
+        $report = $reportText | ConvertFrom-Json
+        $counts = $report.counts
+        $summary = "CIS Level {0} ({1}): {2} pass, {3} fail, {4} n/a, {5} review, {6} exception, {7} error" -f $Level, $Entry.ImageId,
+            $counts.pass, $counts.fail, $counts.na, $counts.review, $counts.exception, $counts.error
+        $failed = @($report.results | Where-Object { $_.status -eq "fail" -or $_.status -eq "error" })
+        if ($failed.Count -gt 0) {
+            Write-Log $summary -Tag "Warn"
+            Write-Log "CIS not met: $(@($failed | ForEach-Object { $_.id }) -join ', ')" -Tag "Warn"
+        }
+        else {
+            Write-Log $summary -Tag "Ok"
+        }
+
+        $script:LastBakeCis = [PSCustomObject]@{ BenchmarkId = [string]$Entry.ImageId; Level = $Level; Report = $reportText; GrubPassword = $grub }
+        return $true
+    }
+    catch {
+        Write-Log "CIS: could not read the seed disk '$SeedPath': $($_.Exception.Message)" -Tag "Error"
+        return $false
+    }
+    finally {
+        if ($mounted) { Dismount-VHD -Path $SeedPath -ErrorAction SilentlyContinue }
+    }
+}
+
 function Get-TempBootUnattendContent {
     # Minimal audit-mode answer file for the temporary sysprep VM only.
     # Generalize WITHOUT /unattend so the gold image does not cache a Deploy
@@ -1373,6 +1705,21 @@ function Get-TempBootUnattendContent {
     }
     else {
         "%WINDIR%\System32\Sysprep\Sysprep.exe /generalize /oobe /shutdown"
+    }
+
+    # CIS: applied and checked here, in audit mode, with the gold still unsealed.
+    $cisCommandXml = ""
+    $sysprepOrder = 2
+    if ($null -ne $script:CisBake) {
+        $sysprepOrder = 3
+        $cisCommandXml = @"
+
+        <RunSynchronousCommand wcm:action="add">
+          <Order>2</Order>
+          <Path>cmd /c C:\$($script:CisGuestDirectory)\bake.cmd</Path>
+          <Description>CIS: apply and check before generalize</Description>
+        </RunSynchronousCommand>
+"@
     }
 
     $content = @"
@@ -1398,9 +1745,9 @@ function Get-TempBootUnattendContent {
           <Order>1</Order>
           <Path>cmd /c if exist %WINDIR%\Panther rmdir /S /Q %WINDIR%\Panther</Path>
           <Description>Remove Panther before generalize</Description>
-        </RunSynchronousCommand>
+        </RunSynchronousCommand>$cisCommandXml
         <RunSynchronousCommand wcm:action="add">
-          <Order>2</Order>
+          <Order>$sysprepOrder</Order>
           <Path>$sysprepPath</Path>
           <Description>Generalize and shut down</Description>
         </RunSynchronousCommand>
@@ -2349,11 +2696,34 @@ function Show-MultiSelectMenu {
     # A locked row is shown and never reached: it is there to say what is already
     # decided - what the bake installs whatever anyone ticks - beside what is not.
     # The cursor skips it, Space does nothing to it, and it is not in the answer.
-    $isLocked = { param($row) [bool]$row.IsLocked }
+    #
+    # A row can also be locked ON by another row: ForcedBy names the id whose selection
+    # decides it for the reader (CIS Level 2 turns Prefer IPv4 on). While that row is
+    # picked this one is drawn ticked and greyed with its ForcedNote; let go of it and the
+    # row is the reader's again, with whatever it was set to before.
+    $isForced = { param($row) $null -ne $row.PSObject.Properties["ForcedBy"] -and [bool]$selected[[string]$row.ForcedBy] }
+    $isLocked = { param($row) [bool]$row.IsLocked -or (& $isForced $row) }
 
     $selected = @{}
     foreach ($item in $Items) {
         $selected[[string]$item.Id] = [bool]$item.Selected
+    }
+
+    # Rows that share a RadioGroup are one choice out of several, drawn (*) / ( ) like the
+    # VHDX form's Fixed and Dynamic: Space picks the row and lets go of the others, and
+    # the picked row's id is in the answer like any ticked one.
+    $radioGroup = { param($row) if ($row.PSObject.Properties["RadioGroup"]) { [string]$row.RadioGroup } else { "" } }
+    $toggle = {
+        param($row)
+        $group = & $radioGroup $row
+        if ([string]::IsNullOrEmpty($group)) {
+            $selected[[string]$row.Id] = -not $selected[[string]$row.Id]
+            return
+        }
+        foreach ($other in $Items) {
+            if ((& $radioGroup $other) -eq $group) { $selected[[string]$other.Id] = $false }
+        }
+        $selected[[string]$row.Id] = $true
     }
 
     $index = 0
@@ -2448,12 +2818,14 @@ function Show-MultiSelectMenu {
             }
 
             $id    = [string]$item.Id
-            $mark  = if ($selected[$id]) { "[x]" } else { "[ ]" }
+            $mark  = if (-not [string]::IsNullOrEmpty((& $radioGroup $item))) { if ($selected[$id]) { "(*)" } else { "( )" } }
+                     elseif ($selected[$id]) { "[x]" } else { "[ ]" }
             $label = "$mark  $($item.Label)"
 
             # Drawn like a ticked row that cannot be untucked, and never with the
             # cursor on it - the cursor is a promise that Space will do something.
             if (& $isLocked $item) {
+                if (& $isForced $item) { $label = "[x]  $($item.Label)  - $($item.ForcedNote)" }
                 Write-Host "    $indent" -NoNewline
                 Write-Studio -Text $label -Key "muted"
                 continue
@@ -2510,8 +2882,7 @@ function Show-MultiSelectMenu {
             if ($virtualKey -eq 32) {
                 # Nothing to toggle on a locked row.
                 if (& $isLocked $rows[$index]) { continue }
-                $id = [string]$rows[$index].Id
-                $selected[$id] = -not $selected[$id]
+                & $toggle $rows[$index]
                 continue
             }
             if ($virtualKey -eq 13) {
@@ -2558,8 +2929,7 @@ function Show-MultiSelectMenu {
             if ($raw -match "^\d+$") {
                 $num = [int]$raw
                 if ($num -ge 1 -and $num -le $Items.Count -and -not (& $isLocked $Items[$num - 1])) {
-                    $id = [string]$Items[$num - 1].Id
-                    $selected[$id] = -not $selected[$id]
+                    & $toggle $Items[$num - 1]
                 }
             }
         }
@@ -3377,8 +3747,11 @@ function Start-InteractiveConfiguration {
         [bool]$CurrentSuppressServerManagerAtLogon = $false,
         [bool]$CurrentSuppressWelcomeExperience = $false,
         [bool]$CurrentSuppressFirstSignInAnimation = $false,
+        [bool]$CurrentDisableSpotlight = $false,
+        [bool]$CurrentDisableSearchBoxSuggestions = $false,
         [bool]$CurrentBlockSignInInputMethods = $false,
         [bool]$CurrentPreferIPv4 = $false,
+        [int]$CurrentCisLevel = 0,
         [bool]$CurrentPreventDeviceEncryption = $true,
         [bool]$CurrentSetVmPowerPlan = $true,
         [bool]$CurrentConfigureEdge = $false,
@@ -3694,9 +4067,9 @@ function Start-InteractiveConfiguration {
                     $featureItems += [PSCustomObject]@{ Id = "power"; Label = "VM power plan (High performance, display/sleep never, no hibernation)"; Selected = $CurrentSetVmPowerPlan; Section = "Recommended (Client)" }
                 }
                 # Applies to both client and server: pin sign-in keyboard to the baked layout.
-                $featureItems += [PSCustomObject]@{ Id = "signin"; Label = "Block per-user input methods on sign-in screen (STIG)"; Selected = $CurrentBlockSignInInputMethods; Section = "Optional" }
+                $featureItems += [PSCustomObject]@{ Id = "signin"; Label = "Block per-user input methods on sign-in screen (STIG)"; Selected = $CurrentBlockSignInInputMethods; Section = "Optional"; ForcedBy = "cis:2"; ForcedNote = "on with CIS Level 2" }
                 # Applies to both: IPv4 ahead of IPv6 in the prefix policies, IPv6 left on.
-                $featureItems += [PSCustomObject]@{ Id = "preferipv4"; Label = "Prefer IPv4 over IPv6 (IPv6 stays on)"; Selected = $CurrentPreferIPv4; Section = "Optional" }
+                $featureItems += [PSCustomObject]@{ Id = "preferipv4"; Label = "Prefer IPv4 over IPv6 (IPv6 stays on)"; Selected = $CurrentPreferIPv4; Section = "Optional"; ForcedBy = "cis:2"; ForcedNote = "on with CIS Level 2" }
                 # Edge ships on both sides of the client/server line, but not on Server Core - that
                 # install has no browser to manage, so a build made only of Core images is never asked.
                 if ($buildHasEdge) {
@@ -3706,8 +4079,18 @@ function Start-InteractiveConfiguration {
                     $featureItems += [PSCustomObject]@{ Id = "svrmgr"; Label = "Suppress Server Manager at logon"; Selected = $CurrentSuppressServerManagerAtLogon; Section = "Optional (Server)" }
                 }
                 if ($buildHasClient) {
-                    $featureItems += [PSCustomObject]@{ Id = "welcome"; Label = "Suppress Getting Started / Welcome Experience"; Selected = $CurrentSuppressWelcomeExperience; Section = "Optional (Client)" }
+                    $featureItems += [PSCustomObject]@{ Id = "welcome"; Label = "Suppress Getting Started / Welcome Experience"; Selected = $CurrentSuppressWelcomeExperience; Section = "Optional (Client)"; ForcedBy = "cis:2"; ForcedNote = "on with CIS Level 2" }
                     $featureItems += [PSCustomObject]@{ Id = "signinanim"; Label = "Suppress first sign-in animation"; Selected = $CurrentSuppressFirstSignInAnimation; Section = "Optional (Client)" }
+                    $featureItems += [PSCustomObject]@{ Id = "spotlight"; Label = "Turn off Windows Spotlight (Enterprise / Education)"; Selected = $CurrentDisableSpotlight; Section = "Optional (Client)"; ForcedBy = "cis:2"; ForcedNote = "on with CIS Level 2" }
+                    $featureItems += [PSCustomObject]@{ Id = "searchsuggest"; Label = "No web suggestions in the search box"; Selected = $CurrentDisableSearchBoxSuggestions; Section = "Optional (Client)" }
+                }
+                # CIS, one of three: only on the HyperV target, where Build-Vms.ps1 finishes
+                # the job on each VM. Images without a benchmark are baked without.
+                if ($targetId -eq "HyperV") {
+                    $cisSection = "CIS Benchmark (Server 2022 / 2025, Windows 11 Pro / Enterprise / Education - Stand-alone)"
+                    $featureItems += [PSCustomObject]@{ Id = "cis:0"; Label = "Off"; Selected = ($CurrentCisLevel -eq 0); Section = $cisSection; RadioGroup = "cis" }
+                    $featureItems += [PSCustomObject]@{ Id = "cis:1"; Label = "Level 1"; Selected = ($CurrentCisLevel -eq 1); Section = $cisSection; RadioGroup = "cis" }
+                    $featureItems += [PSCustomObject]@{ Id = "cis:2"; Label = "Level 2"; Selected = ($CurrentCisLevel -eq 2); Section = $cisSection; RadioGroup = "cis" }
                 }
                 # A blade revisited through Back shows what was ticked last time, not the
                 # defaults it opened with the first time.
@@ -3725,11 +4108,22 @@ function Start-InteractiveConfiguration {
                     $suppressServerManager = $featureChoice -contains "svrmgr"
                     $suppressWelcome = $featureChoice -contains "welcome"
                     $suppressSignInAnimation = $featureChoice -contains "signinanim"
+                    $disableSpotlight = $featureChoice -contains "spotlight"
+                    $disableSearchSuggestions = $featureChoice -contains "searchsuggest"
                     $blockSignIn = $featureChoice -contains "signin"
                     $preferIPv4 = $featureChoice -contains "preferipv4"
                     $configureEdge = $featureChoice -contains "edge"
                     $preventDeviceEncryption = $featureChoice -contains "autode"
                     $setVmPowerPlan = $featureChoice -contains "power"
+                    $cisChoice = "0"
+                    foreach ($picked in @($featureChoice)) { if ("$picked" -match "^cis:(\d)$") { $cisChoice = $Matches[1] } }
+                    # What Level 2 turns on is on, as the blade showed it greyed.
+                    if ($cisChoice -eq "2") {
+                        $blockSignIn = $true
+                        $preferIPv4 = $true
+                        $suppressWelcome = $true
+                        $disableSpotlight = $true
+                    }
                     $goto = "vhdx"
                 }
             }
@@ -3787,8 +4181,13 @@ function Start-InteractiveConfiguration {
                     if ($buildHasClient) {
                         Write-FastfetchInfoRow -Label "suppress welcome exp" -Value $(if ($suppressWelcome) { "Enabled" } else { "Disabled" }) -LabelWidth 24 -IndentWidth 2
                         Write-FastfetchInfoRow -Label "suppress signin anim" -Value $(if ($suppressSignInAnimation) { "Enabled" } else { "Disabled" }) -LabelWidth 24 -IndentWidth 2
+                        Write-FastfetchInfoRow -Label "spotlight" -Value $(if ($disableSpotlight) { "Turned off" } else { "Left to Windows" }) -LabelWidth 24 -IndentWidth 2
+                        Write-FastfetchInfoRow -Label "search suggestions" -Value $(if ($disableSearchSuggestions) { "Turned off" } else { "Left to Windows" }) -LabelWidth 24 -IndentWidth 2
                         Write-FastfetchInfoRow -Label "auto bitlocker" -Value $(if ($preventDeviceEncryption) { "Prevented" } else { "Left to Windows" }) -LabelWidth 24 -IndentWidth 2
                         Write-FastfetchInfoRow -Label "power plan" -Value $(if ($setVmPowerPlan) { "High performance, display/sleep never, no hibernation" } else { "Windows default (Balanced)" }) -LabelWidth 24 -IndentWidth 2
+                    }
+                    if ($targetId -eq "HyperV") {
+                        Write-FastfetchInfoRow -Label "cis benchmark" -Value $(if ($null -ne $cisChoice -and $cisChoice -ne "0") { "Level $cisChoice" } else { "Off" }) -LabelWidth 24 -IndentWidth 2
                     }
                     Write-Host ""
                     Write-Studio -Text "  Disk" -Key "fg"
@@ -3839,8 +4238,11 @@ function Start-InteractiveConfiguration {
         SuppressServerManagerAtLogon = $suppressServerManager
         SuppressWelcomeExperience    = $suppressWelcome
         SuppressFirstSignInAnimation = $suppressSignInAnimation
+        DisableSpotlight             = $disableSpotlight
+        DisableSearchBoxSuggestions  = $disableSearchSuggestions
         BlockSignInInputMethods      = $blockSignIn
         PreferIPv4                   = $preferIPv4
+        CisLevel                     = $(if ($targetId -eq "HyperV" -and $null -ne $cisChoice) { [int]$cisChoice } else { 0 })
         ConfigureEdge                = $configureEdge
         PreventDeviceEncryption      = $preventDeviceEncryption
         SetVmPowerPlan               = $setVmPowerPlan
@@ -5041,7 +5443,7 @@ function Get-LinuxImageCatalog {
             # here instead, and xfs with it (-r). bootcmd, so it runs before anything
             # is installed; it only acts when / really is on device-mapper.
             BakeBootCommands = @(
-                'root=$(findmnt -no SOURCE /); case "$root" in /dev/mapper/*) pv=$(pvs --noheadings -o pv_name 2>/dev/null | head -n1 | tr -d " "); part=$(basename "$(readlink -f "$pv")"); disk=$(lsblk -dno PKNAME "/dev/$part"); num=$(cat "/sys/class/block/$part/partition"); growpart "/dev/$disk" "$num"; pvresize "$pv" && lvextend -r -l +100%FREE "$root"; echo BAKE-LVM-ROOT $(lvs --noheadings -o lv_size "$root" 2>/dev/null | tr -d " ") ;; esac'
+                '[ -e /etc/growroot-disabled ] || root=$(findmnt -no SOURCE /); case "${root:-}" in /dev/mapper/*) pv=$(pvs --noheadings -o pv_name 2>/dev/null | head -n1 | tr -d " "); part=$(basename "$(readlink -f "$pv")"); disk=$(lsblk -dno PKNAME "/dev/$part"); num=$(cat "/sys/class/block/$part/partition"); growpart "/dev/$disk" "$num"; pvresize "$pv" && lvextend -r -l +100%FREE "$root"; echo BAKE-LVM-ROOT $(lvs --noheadings -o lv_size "$root" 2>/dev/null | tr -d " ") ;; esac'
             )
         }
         [PSCustomObject]@{
@@ -5061,7 +5463,7 @@ function Get-LinuxImageCatalog {
             # kernel-uek-modules for i2c-dev - see Oracle 10 above.
             BakePackages  = @("hyperv-daemons", "kernel-uek-modules")
             BakeBootCommands = @(
-                'root=$(findmnt -no SOURCE /); case "$root" in /dev/mapper/*) pv=$(pvs --noheadings -o pv_name 2>/dev/null | head -n1 | tr -d " "); part=$(basename "$(readlink -f "$pv")"); disk=$(lsblk -dno PKNAME "/dev/$part"); num=$(cat "/sys/class/block/$part/partition"); growpart "/dev/$disk" "$num"; pvresize "$pv" && lvextend -r -l +100%FREE "$root"; echo BAKE-LVM-ROOT $(lvs --noheadings -o lv_size "$root" 2>/dev/null | tr -d " ") ;; esac'
+                '[ -e /etc/growroot-disabled ] || root=$(findmnt -no SOURCE /); case "${root:-}" in /dev/mapper/*) pv=$(pvs --noheadings -o pv_name 2>/dev/null | head -n1 | tr -d " "); part=$(basename "$(readlink -f "$pv")"); disk=$(lsblk -dno PKNAME "/dev/$part"); num=$(cat "/sys/class/block/$part/partition"); growpart "/dev/$disk" "$num"; pvresize "$pv" && lvextend -r -l +100%FREE "$root"; echo BAKE-LVM-ROOT $(lvs --noheadings -o lv_size "$root" 2>/dev/null | tr -d " ") ;; esac'
             )
         }
         [PSCustomObject]@{
@@ -5809,6 +6211,18 @@ function Get-LinuxGoldFeatureCatalog {
             Packages  = @()
         }
         [PSCustomObject]@{
+            # Readline keys as PowerShell has them: Ctrl+Left/Right by word,
+            # Ctrl+Backspace/Delete delete a word, Home and End. A file of its own,
+            # included from /etc/inputrc, so the distribution's bindings stay.
+            Id        = "pskeys"
+            Label     = "PowerShell-style keys"
+            DefaultOn = $false
+            Distro    = ""
+            Family    = ""
+            ImageIds  = @()
+            Packages  = @()
+        }
+        [PSCustomObject]@{
             # The only entry that installs anything, and off by default because it is
             # a banner rather than a setting.
             #
@@ -6307,7 +6721,9 @@ function New-CloudInitSeedDisk {
         [Parameter(Mandatory = $true)][string]$VhdxPath,
         [Parameter(Mandatory = $true)][string]$UserData,
         [Parameter(Mandatory = $true)][string]$MetaData,
-        [string]$NetworkConfig
+        [string]$NetworkConfig,
+        # A folder whose content rides along beside the three seed files (the CIS bundle).
+        [string]$ExtraDirectory
     )
 
     $directory = Split-Path -Path $VhdxPath -Parent
@@ -6345,6 +6761,9 @@ function New-CloudInitSeedDisk {
         [System.IO.File]::WriteAllText((Join-Path $root "meta-data"), ($MetaData -replace "`r`n", "`n"), $encoding)
         if (-not [string]::IsNullOrWhiteSpace($NetworkConfig)) {
             [System.IO.File]::WriteAllText((Join-Path $root "network-config"), ($NetworkConfig -replace "`r`n", "`n"), $encoding)
+        }
+        if (-not [string]::IsNullOrWhiteSpace($ExtraDirectory)) {
+            Copy-Item -Path (Join-Path -Path $ExtraDirectory -ChildPath "*") -Destination $root -Recurse -Force -ErrorAction Stop
         }
 
         Write-Log "Wrote cloud-init seed disk '$VhdxPath'" -Tag "Run"
@@ -6394,7 +6813,10 @@ function Get-BakeUserData {
         # names to try in order on the families that set a console keymap.
         [string]$KeymapVariant = "",
         [string[]]$ConsoleKeymaps = @(),
-        [string]$TimeZone = ""
+        [string]$TimeZone = "",
+        # CIS Level 1 or 2: this boot hardens and powers off, a second boot checks and
+        # seals (guest-files\CisLinuxBake.sh). 0 is the one-boot bake.
+        [int]$CisLevel = 0
     )
 
     # $profile would shadow PowerShell's own automatic variable.
@@ -6404,6 +6826,7 @@ function Get-BakeUserData {
     $wantQuietMotd = (@($Features) -contains "quietmotd")
     $wantFastfetch = (@($Features) -contains "fastfetch")
     $wantPrompt = (@($Features) -contains "prompt")
+    $wantPsKeys = (@($Features) -contains "pskeys")
     $wantYay = (@($Features) -contains "yay") -and (([string]$Entry.Distro) -eq "arch")
     $wantCandy = (@($Features) -contains "ilovecandy") -and (([string]$Entry.Distro) -eq "arch")
 
@@ -6547,6 +6970,11 @@ function Get-BakeUserData {
     if ($wantFastfetch -and ([string]$Entry.Distro) -eq "oracle") {
         $bootCommands += ('dnf install -y oracle-epel-release-el' + [string]$Entry.Version)
     }
+    # CIS: the bundle off the seed disk into the image. bootcmd runs on every boot; the
+    # helper does it once.
+    if ($CisLevel -gt 0) {
+        $bootCommands += 'mkdir -p /run/hv-seed && mount -o ro /dev/disk/by-label/CIDATA /run/hv-seed && bash /run/hv-seed/hv-cis-bake.sh install; umount /run/hv-seed 2>/dev/null; true'
+    }
     if ($bootCommands.Count -gt 0) {
         [void]$lines.Add("bootcmd:")
         foreach ($command in $bootCommands) {
@@ -6573,7 +7001,7 @@ function Get-BakeUserData {
 
     $wantMirrorDropIn = $familyProfile.UsesAptModule -and -not [string]::IsNullOrWhiteSpace($MirrorUri)
     $wantGrubDropIn = ([string]$familyProfile.Family) -eq "debian"
-    if ($wantAliases -or $wantPrompt -or $wantFastfetch -or $wantMirrorDropIn -or $wantRegion -or $wantGrubDropIn) {
+    if ($wantAliases -or $wantPrompt -or $wantPsKeys -or $wantFastfetch -or $wantMirrorDropIn -or $wantRegion -or $wantGrubDropIn) {
         [void]$lines.Add("write_files:")
     }
     if ($wantGrubDropIn) {
@@ -6643,6 +7071,29 @@ function Get-BakeUserData {
         [void]$lines.Add("      alias la='ls -A'")
         [void]$lines.Add("      alias ..='cd ..'")
         [void]$lines.Add("      alias cd..='cd ..'")
+    }
+    if ($wantPsKeys) {
+        # Several escape sequences per key: terminals do not agree on what Ctrl+arrow,
+        # Ctrl+Backspace, Home and End send.
+        [void]$lines.Add("  - path: /etc/inputrc.d/hv-studio-keys.inputrc")
+        [void]$lines.Add("    permissions: '0644'")
+        [void]$lines.Add("    content: |")
+        [void]$lines.Add('      # Baked by HyperV-VM-Studio: PowerShell-style keys.')
+        [void]$lines.Add('      # Ctrl+Left / Ctrl+Right: a word back / forward')
+        [void]$lines.Add('      "\e[1;5D": backward-word')
+        [void]$lines.Add('      "\e[5D": backward-word')
+        [void]$lines.Add('      "\e[1;5C": forward-word')
+        [void]$lines.Add('      "\e[5C": forward-word')
+        [void]$lines.Add('      # Ctrl+Backspace / Ctrl+Delete: delete a word back / forward')
+        [void]$lines.Add('      "\C-h": backward-kill-word')
+        [void]$lines.Add('      "\e[127;5u": backward-kill-word')
+        [void]$lines.Add('      "\e[7;5~": backward-kill-word')
+        [void]$lines.Add('      "\e[3;5~": kill-word')
+        [void]$lines.Add('      # Home / End')
+        [void]$lines.Add('      "\e[H": beginning-of-line')
+        [void]$lines.Add('      "\e[F": end-of-line')
+        [void]$lines.Add('      "\eOH": beginning-of-line')
+        [void]$lines.Add('      "\eOF": end-of-line')
     }
     if ($wantFastfetch) {
         # fastfetch's own config, in skel so the per-VM user gets it when cloud-init
@@ -6780,17 +7231,22 @@ function Get-BakeUserData {
         [void]$lines.Add('              PS1="\[\e[1;38;2;122;162;247m\]\w\[\e[0m\] \[\e[1;38;2;247;118;142m\]>\[\e[0m\] "')
         [void]$lines.Add('          fi')
         [void]$lines.Add('      }')
-        [void]$lines.Add('      # Appended, not assigned: Debian and Ubuntu already keep a window-title')
-        [void]$lines.Add('      # writer in PROMPT_COMMAND, and replacing it would be a second change')
-        [void]$lines.Add('      # nobody asked for.')
+        [void]$lines.Add('      # Added, not assigned: whatever is in PROMPT_COMMAND already stays. And')
+        [void]$lines.Add('      # first: Fedora and the EL rebuilds keep a window-title printf there, and')
+        [void]$lines.Add('      # after it $? would be the printf''s - always 0, a > that never turns red.')
         [void]$lines.Add('      case "$PROMPT_COMMAND" in')
         [void]$lines.Add('          *__hv_prompt*) ;;')
         [void]$lines.Add('          "") PROMPT_COMMAND=__hv_prompt ;;')
-        [void]$lines.Add('          *) PROMPT_COMMAND="$PROMPT_COMMAND; __hv_prompt" ;;')
+        [void]$lines.Add('          *) PROMPT_COMMAND="__hv_prompt; $PROMPT_COMMAND" ;;')
         [void]$lines.Add('      esac')
     }
 
     [void]$lines.Add("runcmd:")
+    if ($CisLevel -ge 2) {
+        # Level 2's volumes are made on the second boot, on a disk the host grows in
+        # between: here the root stops growing and lvm2 arrives while there is a network.
+        [void]$lines.Add("  - [ bash, /usr/local/lib/hv-cis/hyperv-bake.sh, prepare ]")
+    }
     # Everything below prints to the console, which is ttyS0 on these images, which is
     # the pipe the host is reading.
     # SINGLE quotes throughout. In a double-quoted PowerShell string $(uname -r) is a
@@ -6967,6 +7423,11 @@ function Get-BakeUserData {
     if ($wantAliases) {
         [void]$lines.Add('  - [ sh, -c, "grep -q 99-hv-studio-aliases /etc/skel/.bashrc || echo \". /etc/profile.d/99-hv-studio-aliases.sh\" >> /etc/skel/.bashrc" ]')
     }
+    if ($wantPsKeys) {
+        # openSUSE ships its inputrc in /usr/etc: an /etc copy replaces it, so it starts
+        # as that copy. A ~/.inputrc of a user's own replaces both - readline reads one file.
+        [void]$lines.Add('  - [ sh, -c, "[ -f /etc/inputrc ] || cp /usr/etc/inputrc /etc/inputrc 2>/dev/null || touch /etc/inputrc; grep -q hv-studio-keys.inputrc /etc/inputrc || printf ''\\n$include /etc/inputrc.d/hv-studio-keys.inputrc\\n'' >> /etc/inputrc" ]')
+    }
     if ($wantFastfetch) {
         # /etc/skel, like the aliases line above: it is what cloud-init copies into the
         # per-VM user's home when it creates that account on the gold's first boot.
@@ -7057,10 +7518,14 @@ function Get-BakeUserData {
     # while every other joined VM synced from the DC (found 2026-09-27). Inserted
     # before timezone, where Oracle 10 has it; a no-op on every image that lists it.
     [void]$lines.Add('  - [ sh, -c, "if ! sed -n \"/^cloud_config_modules:/,/^[a-z_]*:/p\" /etc/cloud/cloud.cfg | grep -qE \"^ *- *\\[? *ntp\\b\"; then sed -i \"/^cloud_config_modules:/,/^[a-z_]*:/{s/^\\( *\\)- timezone$/\\1- ntp\\n\\1- timezone/}\" /etc/cloud/cloud.cfg && sed -n \"/^cloud_config_modules:/,/^[a-z_]*:/p\" /etc/cloud/cloud.cfg | grep -qE \"^ *- ntp$\" && echo BAKE-NTP-MODULE-ADDED || echo BAKE-NTP-MODULE-MISSING; fi" ]')
-    [void]$lines.Add("  - [ cloud-init, clean, '--logs', '--machine-id' ]")
-    [void]$lines.Add("  - [ sh, -c, 'rm -f /etc/ssh/ssh_host_*' ]")
+    # Generalize: the gold must carry no identity of its own. Collected rather than
+    # written straight into runcmd, because a CIS bake runs these on its SECOND boot -
+    # after the check, from a script - and a plain bake runs them here.
+    $seal = New-Object System.Collections.Generic.List[string]
+    [void]$seal.Add("cloud-init clean --logs --machine-id")
+    [void]$seal.Add("rm -f /etc/ssh/ssh_host_*")
     foreach ($artifact in @($familyProfile.NetworkArtifacts)) {
-        [void]$lines.Add("  - [ sh, -c, 'rm -f $artifact' ]")
+        [void]$seal.Add("rm -f $artifact")
     }
     # The bake's resolver, emptied rather than left for the VM. Rocky 9's cloud-init
     # renders to ifcfg files, and that renderer READS the existing /etc/resolv.conf and
@@ -7071,14 +7536,14 @@ function Get-BakeUserData {
     # NetworkManager on Rocky 10, Fedora and openSUSE writes it afresh at boot either
     # way; on openSUSE it is a plain file NetworkManager generated for the bake network.
     if ($familyProfile.Family -in @("rhel", "suse")) {
-        [void]$lines.Add("  - [ sh, -c, '[ -L /etc/resolv.conf ] || : > /etc/resolv.conf' ]")
+        [void]$seal.Add("[ -L /etc/resolv.conf ] || : > /etc/resolv.conf")
     }
-    [void]$lines.Add("  - [ sh, -c, 'truncate -s 0 /etc/machine-id' ]")
+    [void]$seal.Add("truncate -s 0 /etc/machine-id")
     # The bake's hostname, same reasoning: /etc/hostname still said "bake", so every VM
     # logged its first seconds as "bake" until cloud-init set the real name. Emptied,
     # systemd falls back to its built-in name (localhost, or the distribution's own)
     # for those seconds instead.
-    [void]$lines.Add("  - [ sh, -c, ': > /etc/hostname' ]")
+    [void]$seal.Add(": > /etc/hostname")
     # The bake's own journal, with the identity it belonged to. Where the journal is
     # persistent (Rocky, Fedora, Debian, Ubuntu, openSUSE, Arch) journald keeps it in
     # /var/log/journal/<machine-id>, and resetting the machine-id does not move it: every
@@ -7091,7 +7556,11 @@ function Get-BakeUserData {
     # a race on the 2026-09-27 parallel round - it wrote again 6 s later and recreated
     # the bake's directory in the Ubuntu 26.04 gold. Relinquished, journald logs the
     # rest of the bake to /run and has nothing under /var/log/journal left to recreate.
-    [void]$lines.Add("  - [ sh, -c, 'journalctl --relinquish-var && rm -rf /var/log/journal/*' ]")
+    [void]$seal.Add("journalctl --relinquish-var && rm -rf /var/log/journal/*")
+    if ($CisLevel -gt 0) {
+        # The bake's audit trail and any integrity database are the bake's, not a VM's.
+        [void]$seal.Add("find /var/log/audit -type f -delete 2>/dev/null; rm -f /var/lib/aide/aide.db /var/lib/aide/aide.db.new /var/lib/aide/aide.db.gz /var/lib/aide/aide.db.new.gz")
+    }
     # Ubuntu 26.04 builds its initrd with dracut in hostonly mode, which copies the live
     # /etc/hostname and /etc/machine-id into it - the bake's "bake" and its id, as they
     # were when the kernel was installed. Every VM's initrd then set the hostname "bake"
@@ -7100,7 +7569,7 @@ function Get-BakeUserData {
     # update-initramfs). The other dracut distributions here carry an empty
     # machine-id placeholder already and initramfs-tools copies neither file.
     if (([string]$Entry.Distro) -eq "ubuntu") {
-        [void]$lines.Add("  - [ sh, -c, 'if dpkg -s dracut >/dev/null 2>&1; then update-initramfs -u -k all && echo BAKE-INITRD-REBUILT || echo BAKE-INITRD-FAILED; fi' ]")
+        [void]$seal.Add("if dpkg -s dracut >/dev/null 2>&1; then update-initramfs -u -k all && echo BAKE-INITRD-REBUILT || echo BAKE-INITRD-FAILED; fi")
     }
     # SELinux labels on the mount points hidden under btrfs subvolumes. Fedora Cloud's
     # image build creates /var and /home in the root subvolume before labelling
@@ -7115,21 +7584,33 @@ function Get-BakeUserData {
                'dev=$(findmnt -no SOURCE / | sed "s/\[.*//"); rs=$(findmnt -no FSROOT /); t=$(mktemp -d); ' +
                'if mount -o subvolid=5 "$dev" "$t"; then findmnt -rn -t btrfs -o TARGET | grep -vx / | while read -r m; do h="$t$rs$m"; [ -d "$h" ] || continue; want=$(matchpathcon -n "$m"); have=$(stat -c %C "$h"); ' +
                'if [ "$have" != "$want" ]; then chcon "$want" "$h" && echo "BAKE-RELABEL $m $have -> $want" || echo "BAKE-RELABEL-FAILED $m"; fi; done; umount "$t"; fi; rmdir "$t"; fi'
-    [void]$lines.Add("  - [ sh, -c, '" + $relabel + "' ]")
+    [void]$seal.Add($relabel)
     # The diagnostic account goes here, at the end, once everything that might have
     # needed it has succeeded. -f because the account may own a running process, -r to
     # take its home directory with it, and the sudoers drop-in is cloud-init's own file
     # for the users it provisioned - it names this account and nothing else.
-    [void]$lines.Add("  - [ sh, -c, 'userdel -f -r bake 2>/dev/null || true' ]")
-    [void]$lines.Add("  - [ sh, -c, 'rm -f /etc/sudoers.d/90-cloud-init-users' ]")
-    # Both, on purpose. /dev/console resolves to whichever console= came LAST on the
-    # kernel command line, so on an image that ends up with console=tty1 the sentinel
-    # would land on the video console and never reach the pipe the host is reading -
-    # and a bake that worked would be reported as a failure. Naming the port directly
-    # removes the guess; the redirect to /dev/console stays for the operator watching
-    # the Hyper-V window.
-    [void]$lines.Add("  - [ sh, -c, 'echo BAKE-OK > /dev/console' ]")
-    [void]$lines.Add("  - [ sh, -c, 'echo BAKE-OK > /dev/ttyS0 || true' ]")
+    [void]$seal.Add("userdel -f -r bake 2>/dev/null || true")
+    [void]$seal.Add("rm -f /etc/sudoers.d/90-cloud-init-users")
+    if ($CisLevel -gt 0) {
+        # Harden now, power off, and let the second boot check the system as it then is:
+        # the bundle's finish unit runs the check, then this same generalize, then says
+        # BAKE-OK. The script travels on the seed disk; its output joins the bake report.
+        $script:LastBakeGeneralizeScript = "#!/bin/bash`n# HyperV-VM-Studio: generalize the gold (CIS bake, second boot).`nexec >> /run/hv-bake.report 2>&1`n" + ($seal -join "`n") + "`n"
+        [void]$lines.Add("  - [ bash, /usr/local/lib/hv-cis/hyperv-bake.sh, harden ]")
+    }
+    else {
+        foreach ($command in $seal) {
+            [void]$lines.Add("  - [ sh, -c, '" + $command + "' ]")
+        }
+        # Both, on purpose. /dev/console resolves to whichever console= came LAST on the
+        # kernel command line, so on an image that ends up with console=tty1 the sentinel
+        # would land on the video console and never reach the pipe the host is reading -
+        # and a bake that worked would be reported as a failure. Naming the port directly
+        # removes the guess; the redirect to /dev/console stays for the operator watching
+        # the Hyper-V window.
+        [void]$lines.Add("  - [ sh, -c, 'echo BAKE-OK > /dev/console' ]")
+        [void]$lines.Add("  - [ sh, -c, 'echo BAKE-OK > /dev/ttyS0 || true' ]")
+    }
     [void]$lines.Add("power_state:")
     [void]$lines.Add("  mode: poweroff")
     [void]$lines.Add("  timeout: 30")
@@ -7317,7 +7798,11 @@ function Invoke-LinuxBakeBoot {
         [object]$Config,
         [bool]$ApplyUpdates = $false,
         [string[]]$ExtraPackages = @(),
-        [int]$TimeoutMinutes = 30
+        [int]$TimeoutMinutes = 30,
+        # CIS Level 1 or 2: two boots, the bundle in and the report out on the seed disk.
+        [int]$CisLevel = 0,
+        # Level 2: what the disk grows to between the boots, for the separate volumes.
+        [int]$CisGrowToGB = 0
     )
 
     # Named like its working disk, so VM, disk and bake log are one name.
@@ -7423,9 +7908,14 @@ function Invoke-LinuxBakeBoot {
             }
             Write-Log ("Baking region: LANG {0}, formats {1}, keymap {2}, time zone {3}" -f $region.Language, $region.Locale, (Get-LinuxKeymap -LocaleTag ([string]$Config.KeyboardLayout)), $region.TimeZone) -Tag "Info"
         }
-        $userData = Get-BakeUserData -Entry $Entry -ApplyUpdates $ApplyUpdates -ExtraPackages $ExtraPackages -MirrorUri $mirrorUri -Features $bakeFeatures @region
+        $userData = Get-BakeUserData -Entry $Entry -ApplyUpdates $ApplyUpdates -ExtraPackages $ExtraPackages -MirrorUri $mirrorUri -Features $bakeFeatures -CisLevel $CisLevel @region
         $metaData = "instance-id: bake-" + [DateTime]::UtcNow.ToString("yyyyMMddHHmmss") + "`nlocal-hostname: bake`n"
-        $null = New-CloudInitSeedDisk -VhdxPath $seedPath -UserData $userData -MetaData $metaData -NetworkConfig $networkConfig
+        $seedExtra = ""
+        if ($CisLevel -gt 0) {
+            $seedExtra = New-CisLinuxSeedFolder -Entry $Entry -Level $CisLevel -GeneralizeScript $script:LastBakeGeneralizeScript `
+                -Directory (Join-Path -Path (Split-Path -Parent $seedPath) -ChildPath "seed-cis")
+        }
+        $null = New-CloudInitSeedDisk -VhdxPath $seedPath -UserData $userData -MetaData $metaData -NetworkConfig $networkConfig -ExtraDirectory $seedExtra
 
         # The boot device is named BEFORE the seed is attached, and by path rather than
         # by position: with two disks on the controller, "the first one" stops meaning
@@ -7439,26 +7929,63 @@ function Invoke-LinuxBakeBoot {
 
         Set-VMComPort -VMName $vmName -Number 1 -Path "\\.\pipe\$pipeName" -ErrorAction Stop
 
-        Write-Log "Starting '$vmName' - cloud-init bake, up to $TimeoutMinutes min, installing $($Entry.BakePackages -join ', ')" -Tag "Run"
-        Start-VM -Name $vmName -ErrorAction Stop
+        # One boot of the bake VM: start, read the serial port until the guest goes down,
+        # and make sure it is off. $null when it had to be stopped.
+        $bootOnce = {
+            Start-VM -Name $vmName -ErrorAction Stop
 
-        $transcript = Read-VmSerialConsole -PipeName $pipeName -VmName $vmName -TimeoutMinutes $TimeoutMinutes
+            $read = Read-VmSerialConsole -PipeName $pipeName -VmName $vmName -TimeoutMinutes $TimeoutMinutes
 
-        # The pipe closing usually means the guest went down, but wait on the power state
-        # as well: that is the thing that actually says the disk is no longer in use.
-        $deadline = (Get-Date).AddMinutes(5)
-        while ((Get-Date) -lt $deadline) {
+            # The pipe closing usually means the guest went down, but wait on the power state
+            # as well: that is the thing that actually says the disk is no longer in use.
+            $deadline = (Get-Date).AddMinutes(5)
+            while ((Get-Date) -lt $deadline) {
+                $vm = Get-VM -Name $vmName -ErrorAction SilentlyContinue
+                if ($null -eq $vm -or $vm.State -eq "Off") { break }
+                Start-Sleep -Seconds 5
+            }
+
             $vm = Get-VM -Name $vmName -ErrorAction SilentlyContinue
-            if ($null -eq $vm -or $vm.State -eq "Off") { break }
-            Start-Sleep -Seconds 5
+            if ($vm -and $vm.State -ne "Off") {
+                Write-Log "The bake VM did not power off within the timeout - stopping it" -Tag "Warn"
+                Stop-VM -Name $vmName -TurnOff -Force -ErrorAction SilentlyContinue
+                return $null
+            }
+            return [string]$read
         }
 
-        $vm = Get-VM -Name $vmName -ErrorAction SilentlyContinue
-        if ($vm -and $vm.State -ne "Off") {
-            Write-Log "The bake VM did not power off within the timeout - stopping it" -Tag "Warn"
-            Stop-VM -Name $vmName -TurnOff -Force -ErrorAction SilentlyContinue
+        Write-Log "Starting '$vmName' - cloud-init bake, up to $TimeoutMinutes min, installing $($Entry.BakePackages -join ', ')" -Tag "Run"
+        $transcript = & $bootOnce
+        if ($null -eq $transcript) {
             Write-Log "The gold may be incomplete: cloud-init never reported finishing" -Tag "Error"
             return $false
+        }
+
+        # CIS: that boot hardened the system and powered off. The second one checks it as
+        # it then is - kernel parameters, mounts and the audit lock only hold after a boot -
+        # and seals the gold. In between, Level 2's disk grows: its volumes are made before
+        # the filesystems mount, in the space behind a root that has stopped growing.
+        if ($CisLevel -gt 0 -and $transcript -match "BAKE-CIS-REBOOT") {
+            foreach ($match in ([regex]::Matches($transcript, "CIS-FIX-FAILED\s*([^\r\n]*)"))) {
+                Write-Log "CIS fix failed: $($match.Groups[1].Value.Trim())" -Tag "Warn"
+            }
+            foreach ($match in ([regex]::Matches($transcript, "CIS-FIX-DONE\s*([^\r\n]*)"))) {
+                Write-Log "CIS fix: $($match.Groups[1].Value.Trim())" -Tag "Info"
+            }
+            if ($CisLevel -ge 2 -and $CisGrowToGB -gt 0) {
+                $targetBytes = [int64]$CisGrowToGB * 1GB
+                if ((Get-VHD -Path $VhdxPath -ErrorAction Stop).Size -lt $targetBytes) {
+                    Write-Log "Growing the gold to $CisGrowToGB GB for the CIS Level 2 volumes" -Tag "Run"
+                    Resize-VHD -Path $VhdxPath -SizeBytes $targetBytes -ErrorAction Stop
+                }
+            }
+            Write-Log "Starting '$vmName' again - CIS check and seal, up to $TimeoutMinutes min" -Tag "Run"
+            $second = & $bootOnce
+            if ($null -eq $second) {
+                Write-Log "The gold is NOT baked: the CIS check never finished" -Tag "Error"
+                return $false
+            }
+            $transcript += "`n" + $second
         }
 
         # Beside the run's own log, not beside the gold. The golds folder holds disks
@@ -7507,6 +8034,18 @@ function Invoke-LinuxBakeBoot {
             return $false
         }
         if ($transcript -match "BAKE-REGION\s+([^\r\n]+)") { Write-Log "Gold region: $($Matches[1].Trim())" -Tag "Info" }
+
+        if ($CisLevel -gt 0) {
+            if ($transcript -match "BAKE-LAYOUT-FAILED\s*([^\r\n]*)") {
+                Write-Log "CIS Level 2: the separate volumes were not made - $($Matches[1].Trim()). See '$logPath'" -Tag "Error"
+                return $false
+            }
+            if ($transcript -notmatch "BAKE-OK") {
+                Write-Log "The CIS bake did not finish - the gold is NOT baked. See '$logPath'" -Tag "Error"
+                return $false
+            }
+            if (-not (Read-CisLinuxSeedResult -SeedPath $seedPath -Entry $Entry -Level $CisLevel)) { return $false }
+        }
 
         if ($transcript -match "BAKE-OK") {
             # BAKE-PKG first. The sentinel says cloud-init reached the end; it does not
@@ -8083,7 +8622,7 @@ function Start-LinuxInteractiveConfiguration {
                 }
                 if (Test-BladeAnswer -Value $answer) {
                     $addressChoice = if ($bakeUseDhcp) { "dhcp" } else { "static" }
-                    $goto = "mirror"
+                    $goto = "packages"
                 }
             }
             "mirror" {
@@ -8096,8 +8635,16 @@ function Start-LinuxInteractiveConfiguration {
                 # over to; a question whose every answer is worse than the default is not a
                 # question. $bakeMirrorRegion stays "default", which Get-AptMirrorUri turns
                 # into an empty URI, which leaves the apt block out entirely.
-                $goto = "packages"
+                #
+                # After the features blade, because that is where CIS is chosen: the
+                # benchmark wants every apt source on https and a country mirror serves http
+                # only, so with CIS on there is nothing to ask - the default stays.
+                $goto = "confirm"
                 if (-not (Get-LinuxFamilyProfile -Family $entry.Family).OffersMirror) {
+                    $bakeMirrorRegion = "default"
+                    $asked = $false
+                }
+                elseif ($null -ne $cisChoice -and $cisChoice -ne "0") {
                     $bakeMirrorRegion = "default"
                     $asked = $false
                 }
@@ -8178,9 +8725,17 @@ function Start-LinuxInteractiveConfiguration {
                         Section  = "Optional"
                     }
                 }
-                $goto = "confirm"
+                # CIS, one of three - where the bundle has this image's benchmark. The feature
+                # blade is only reached with a bake, which is what the hardening needs.
+                if (Test-CisLinuxBenchmark -ImageId ([string]$entry.ImageId)) {
+                    $featureItems += [PSCustomObject]@{ Id = "cis:0"; Label = "Off"; Selected = ($CisLevel -eq 0); Section = "CIS Benchmark"; RadioGroup = "cis" }
+                    $featureItems += [PSCustomObject]@{ Id = "cis:1"; Label = "Level 1 Server"; Selected = ($CisLevel -eq 1); Section = "CIS Benchmark"; RadioGroup = "cis" }
+                    $featureItems += [PSCustomObject]@{ Id = "cis:2"; Label = "Level 2 Server  (separate volumes, 40 GB at least; no snaps, no containers)"; Selected = ($CisLevel -eq 2); Section = "CIS Benchmark"; RadioGroup = "cis" }
+                }
+                $goto = "mirror"
                 if (@($featureItems | Where-Object { -not $_.IsLocked }).Count -eq 0) {
                     $bakeFeatures = @()
+                    $cisChoice = $null
                     $asked = $false
                 }
                 else {
@@ -8195,7 +8750,9 @@ function Start-LinuxInteractiveConfiguration {
                         -StatusLines ([ordered]@{ distro = $entry.Name; language = $language })
                     if (Test-BladeAnswer -Value $answer) {
                         $featureAnswer = $answer
-                        $bakeFeatures = $answer
+                        $bakeFeatures = @($answer | Where-Object { "$_" -notmatch "^cis:" })
+                        $cisChoice = "0"
+                        foreach ($picked in @($answer)) { if ("$picked" -match "^cis:(\d)$") { $cisChoice = $Matches[1] } }
                     }
                 }
             }
@@ -8272,6 +8829,9 @@ function Start-LinuxInteractiveConfiguration {
                             Write-FastfetchInfoRow -Label "extra packages" -Value (@($bakeExtraPackages) -join ", ") -LabelWidth 24 -IndentWidth 2
                         }
                         Write-FastfetchInfoRow -Label "apply updates" -Value "Yes - full package upgrade" -LabelWidth 24 -IndentWidth 2
+                        if ($null -ne $cisChoice -and $cisChoice -ne "0") {
+                            Write-FastfetchInfoRow -Label "cis benchmark" -Value "Level $cisChoice Server" -LabelWidth 24 -IndentWidth 2
+                        }
                         $featureShown = "none"
                         if (@($bakeFeatures).Count -gt 0) {
                             $featureLabels = @()
@@ -8334,6 +8894,7 @@ function Start-LinuxInteractiveConfiguration {
         BakeVlanId       = $bakeVlanId
         BakeMirrorRegion = $bakeMirrorRegion
         BakeFeatures     = $bakeFeatures
+        CisLevel         = $(if ($null -ne $cisChoice -and $switchName -ne "__skip__") { [int]$cisChoice } else { 0 })
     }
 }
 
@@ -8371,6 +8932,32 @@ function Invoke-LinuxGoldRun {
         if (-not (Test-BakeVmMemory -Bytes $script:BakeVmMemoryLinux)) { return $false }
     }
 
+    # CIS: only with a bake, and only where the bundle has this image's benchmark.
+    $goldCisLevel = 0
+    if ([int]$Config.CisLevel -gt 0) {
+        if ([string]::IsNullOrWhiteSpace([string]$Config.BakeSwitchName)) {
+            Write-Log "CIS Level $([int]$Config.CisLevel) not applied: it needs the bake" -Tag "Warn"
+        }
+        elseif (-not (Test-CisLinuxBenchmark -ImageId ([string]$entry.ImageId))) {
+            Write-Log "No CIS benchmark for '$($entry.ImageId)' - this gold is baked without" -Tag "Warn"
+        }
+        else {
+            $goldCisLevel = [int]$Config.CisLevel
+            try { $null = Get-CisSite }
+            catch {
+                Write-Log "CIS: $($_.Exception.Message)" -Tag "Error"
+                return $false
+            }
+            Write-Log "CIS Benchmark: Level $goldCisLevel Server" -Tag "Info"
+            # A country mirror serves http only, and the benchmark wants every apt source on
+            # https - the two cannot both be had.
+            if (-not [string]::IsNullOrWhiteSpace((Get-AptMirrorUri -Entry $entry -RegionCode ([string]$Config.BakeMirrorRegion)))) {
+                Write-Log "CIS needs https apt sources and a country mirror serves http only - this gold keeps the distribution's default mirror" -Tag "Warn"
+                $Config.BakeMirrorRegion = "default"
+            }
+        }
+    }
+
     try {
         $imagePath = Get-CachedLinuxImage -Entry $entry -CacheDirectory $Config.CacheDirectory
     }
@@ -8381,8 +8968,15 @@ function Invoke-LinuxGoldRun {
 
     try {
         $checksum = (Get-FileHash -LiteralPath $imagePath -Algorithm $entry.Algorithm).Hash.ToLowerInvariant()
+        # Level 2: the root is 12 GB on the first boot and stays that; the host grows the
+        # disk afterwards and the rest becomes /home, /var, /var/tmp, /var/log and
+        # /var/log/audit. 40 GB at least. An image larger than the root (Oracle's template,
+        # whose root is an LV filling it) keeps its size and gets the volumes on top.
+        $firstDiskGB = [int]$Config.DiskSizeGB
+        if ($goldCisLevel -ge 2) { $firstDiskGB = 12 }
+
         $vhdxPath = New-LinuxGoldImage -Entry $entry -ImagePath $imagePath `
-            -OutputDirectory (Get-GoldTargetDirectory -OutputDirectory $Config.OutputDirectory -Target $target) -DiskSizeGB $Config.DiskSizeGB `
+            -OutputDirectory (Get-GoldTargetDirectory -OutputDirectory $Config.OutputDirectory -Target $target) -DiskSizeGB $firstDiskGB `
             -VhdType $(if ($Config.VhdType) { [string]$Config.VhdType } else { "Fixed" }) -GoldName $goldName
     }
     catch {
@@ -8398,9 +8992,23 @@ function Invoke-LinuxGoldRun {
         $manifest = New-LinuxGoldManifest -Entry $entry -Language $Config.Language -Locale $Config.Locale `
             -KeyboardLayout $Config.KeyboardLayout -TimeZone $Config.TimeZone -Kernel $Kernel -SourceChecksum $checksum `
             -UpdatesApplied ($Baked -and [bool]$Config.BakeApplyUpdates) -Features @($Config.BakeFeatures | Where-Object { $_ })
+        $cis = $script:LastBakeCis
+        if ($Baked -and $null -ne $cis) {
+            $manifest["cis"] = [ordered]@{ benchmarkId = $cis.BenchmarkId; level = $cis.Level }
+            # The benchmark sets a bootloader password; normal boots do not ask for it,
+            # editing a boot entry does. One per gold, the same on every VM from it.
+            if (-not [string]::IsNullOrWhiteSpace($cis.GrubPassword)) { $manifest["cis"]["grubPassword"] = $cis.GrubPassword }
+        }
         $goldPath = Complete-GoldImage -WorkingPath $vhdxPath -Target $target -Manifest $manifest `
             -Generation ([int]$entry.Generation)
-        return (-not [string]::IsNullOrWhiteSpace($goldPath))
+        if ([string]::IsNullOrWhiteSpace($goldPath)) { return $false }
+        if ($Baked -and $null -ne $cis) {
+            [System.IO.File]::WriteAllText("$goldPath.cis.json", $cis.Report, (New-Object System.Text.UTF8Encoding($false)))
+            if (-not [string]::IsNullOrWhiteSpace($cis.GrubPassword)) {
+                Write-Log "GRUB password of this gold is in its sidecar (cis.grubPassword)" -Tag "Info"
+            }
+        }
+        return $true
     }
 
     if ([string]::IsNullOrWhiteSpace([string]$Config.BakeSwitchName)) {
@@ -8435,9 +9043,18 @@ function Invoke-LinuxGoldRun {
         }
     }
 
+    $cisGrowToGB = 0
+    if ($goldCisLevel -ge 2) {
+        $imageGB = [int][math]::Ceiling((Get-VHD -Path $vhdxPath -ErrorAction Stop).Size / 1GB)
+        $cisGrowToGB = [math]::Max([int]$Config.DiskSizeGB, 40)
+        if ($imageGB -gt 12) { $cisGrowToGB = [math]::Max($cisGrowToGB, $imageGB + 28) }
+    }
+
     $script:LastBakeKernel = ""
+    $script:LastBakeCis = $null
     $baked = Invoke-LinuxBakeBoot -Entry $entry -VhdxPath $vhdxPath -SwitchName ([string]$Config.BakeSwitchName) `
-        -Config $Config -ApplyUpdates ([bool]$Config.BakeApplyUpdates) -ExtraPackages $bakePackages
+        -Config $Config -ApplyUpdates ([bool]$Config.BakeApplyUpdates) -ExtraPackages $bakePackages `
+        -CisLevel $goldCisLevel -CisGrowToGB $cisGrowToGB
     if (-not $baked) {
         Write-Log "'$vhdxPath' was built but the bake did not finish - left unnamed and without a sidecar, so Build-Vms.ps1 will not use it" -Tag "Error"
         return $false
@@ -9072,28 +9689,59 @@ function Set-OfflineServerManagerPolicy {
     }
 }
 
-function Set-OfflineWelcomeExperiencePolicy {
-    param([string]$MountRoot)
+function Set-OfflineCloudContentUserPolicy {
+    # CloudContent.admx lists these under User Configuration: Windows reads them from
+    # HKCU only, and the same value under HKLM does nothing. So they go into the Default
+    # user's NTUSER.DAT - every new profile is copied from it.
+    param(
+        [string]$MountRoot,
+        # DisableWindowsSpotlightWindowsWelcomeExperience and/or DisableWindowsSpotlightFeatures.
+        [string[]]$ValueNames
+    )
 
-    $softwareHive = Join-Path -Path $MountRoot -ChildPath "Windows\System32\config\SOFTWARE"
-    $hiveRoot = "HKLM\OfflineImageWelcome"
+    $userHive = Join-Path -Path $MountRoot -ChildPath "Users\Default\NTUSER.DAT"
+    $hiveRoot = "HKLM\OfflineImageDefaultUser"
 
-    Write-Log "Suppressing Windows Welcome Experience at logon" -Tag "Run"
-    & reg.exe load $hiveRoot $softwareHive | Out-Null
+    Write-Log "Baking Cloud Content user policy into the Default user's profile: $($ValueNames -join ', ')" -Tag "Run"
+    & reg.exe load $hiveRoot $userHive | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to load offline SOFTWARE hive for Welcome Experience policy (exit $LASTEXITCODE)"
+        throw "Failed to load the offline Default user hive for the Cloud Content policy (exit $LASTEXITCODE)"
     }
 
     try {
-        # Machine-wide Group Policy equivalent (Computer Configuration > Administrative
-        # Templates > Windows Components > Cloud Content > "Turn off the Windows Welcome
-        # Experience"). Same rationale as the Server Manager policy above - HKLM policy
-        # key, not an HKCU tweak, since there is no real user hive to target offline.
-        $policyPath = "Registry::$hiveRoot\Policies\Microsoft\Windows\CloudContent"
+        $policyPath = "Registry::$hiveRoot\Software\Policies\Microsoft\Windows\CloudContent"
         if (-not (Test-Path -Path $policyPath)) {
             New-Item -Path $policyPath -Force | Out-Null
         }
-        Set-ItemProperty -Path $policyPath -Name "DisableWindowsSpotlightWindowsWelcomeExperience" -Value 1 -Type DWord -Force
+        foreach ($valueName in $ValueNames) {
+            Set-ItemProperty -Path $policyPath -Name $valueName -Value 1 -Type DWord -Force
+        }
+    }
+    finally {
+        Dismount-ImageHive -HiveRoot $hiveRoot
+    }
+}
+
+function Set-OfflineSearchBoxSuggestionsPolicy {
+    param([string]$MountRoot)
+
+    $softwareHive = Join-Path -Path $MountRoot -ChildPath "Windows\System32\config\SOFTWARE"
+    $hiveRoot = "HKLM\OfflineImageSearchSuggest"
+
+    Write-Log "Turning off web suggestions in the search box" -Tag "Run"
+    & reg.exe load $hiveRoot $softwareHive | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to load offline SOFTWARE hive for the search box suggestions policy (exit $LASTEXITCODE)"
+    }
+
+    try {
+        # Start menu search shows local results only. Explorer reads this one from HKLM
+        # as well as HKCU, so the machine key covers every account.
+        $policyPath = "Registry::$hiveRoot\Policies\Microsoft\Windows\Explorer"
+        if (-not (Test-Path -Path $policyPath)) {
+            New-Item -Path $policyPath -Force | Out-Null
+        }
+        Set-ItemProperty -Path $policyPath -Name "DisableSearchBoxSuggestions" -Value 1 -Type DWord -Force
     }
     finally {
         Dismount-ImageHive -HiveRoot $hiveRoot
@@ -9404,6 +10052,8 @@ function Set-OfflineImageCustomization {
         [bool]$SuppressServerManagerAtLogon = $false,
         [bool]$SuppressWelcomeExperience = $false,
         [bool]$SuppressFirstSignInAnimation = $false,
+        [bool]$DisableSpotlight = $false,
+        [bool]$DisableSearchBoxSuggestions = $false,
         [bool]$BlockSignInInputMethods = $false,
         [bool]$PreferIPv4 = $false,
         [bool]$PreventDeviceEncryption = $false,
@@ -9514,8 +10164,14 @@ function Set-OfflineImageCustomization {
         }
 
         if ($IsClient) {
-            if ($SuppressWelcomeExperience) {
-                Set-OfflineWelcomeExperiencePolicy -MountRoot $mountRoot
+            $cloudContentValues = @()
+            if ($SuppressWelcomeExperience) { $cloudContentValues += "DisableWindowsSpotlightWindowsWelcomeExperience" }
+            if ($DisableSpotlight) { $cloudContentValues += "DisableWindowsSpotlightFeatures" }
+            if ($cloudContentValues.Count -gt 0) {
+                Set-OfflineCloudContentUserPolicy -MountRoot $mountRoot -ValueNames $cloudContentValues
+            }
+            if ($DisableSearchBoxSuggestions) {
+                Set-OfflineSearchBoxSuggestionsPolicy -MountRoot $mountRoot
             }
             if ($SuppressFirstSignInAnimation) {
                 Set-OfflineFirstSignInAnimationPolicy -MountRoot $mountRoot
@@ -9598,6 +10254,9 @@ function New-WindowsVhdxImage {
         # Locales / RDP / firewall are applied offline after generalize.
 
         Set-TempBootUnattend -Content $TempBootUnattendContent
+        if ($null -ne $script:CisBake) {
+            Copy-CisBundleToImage -OsRoot "W:\"
+        }
         Set-BootFiles
 
         Dismount-VHD -Path $VhdPath
@@ -9775,11 +10434,13 @@ function Convert-ToGeneralizedImage {
             }
         }
 
-        Write-Log "Starting '$vmName' - sysprep, up to 45 min" -Tag "Run"
+        # CIS first applies and checks a few hundred settings, then sysprep runs as always.
+        $sysprepMinutes = if ($null -ne $script:CisBake) { 60 } else { 45 }
+        Write-Log "Starting '$vmName' - $(if ($null -ne $script:CisBake) { 'CIS, then ' })sysprep, up to $sysprepMinutes min" -Tag "Run"
         $sysprepClock = [System.Diagnostics.Stopwatch]::StartNew()
         Start-VM -Name $vmName | Out-Null
 
-        if (-not (Wait-VmShutdown -VmName $vmName)) {
+        if (-not (Wait-VmShutdown -VmName $vmName -TimeoutMinutes $sysprepMinutes)) {
             throw "Sysprep did not complete before the timeout"
         }
 
@@ -10088,6 +10749,8 @@ function Invoke-ImageBuildPipeline {
         [bool]$SuppressServerManagerAtLogon = $false,
         [bool]$SuppressWelcomeExperience = $false,
         [bool]$SuppressFirstSignInAnimation = $false,
+        [bool]$DisableSpotlight = $false,
+        [bool]$DisableSearchBoxSuggestions = $false,
         [bool]$BlockSignInInputMethods = $false,
         [bool]$PreferIPv4 = $false,
         [bool]$PreventDeviceEncryption = $false,
@@ -10166,6 +10829,9 @@ function Invoke-ImageBuildPipeline {
         if (-not (Convert-ToGeneralizedImage -VhdPath $VhdPath -EnableTpm:$isClient)) {
             return $false
         }
+        if ($null -ne $script:CisBake -and -not (Read-CisBakeResult -VhdPath $VhdPath)) {
+            return $false
+        }
     }
     else {
         Write-Log "SkipSysprep - not generalizing '$VhdPath'" -Tag "Info"
@@ -10192,6 +10858,8 @@ function Invoke-ImageBuildPipeline {
             -SuppressServerManagerAtLogon $SuppressServerManagerAtLogon `
             -SuppressWelcomeExperience $SuppressWelcomeExperience `
             -SuppressFirstSignInAnimation $SuppressFirstSignInAnimation `
+            -DisableSpotlight $DisableSpotlight `
+            -DisableSearchBoxSuggestions $DisableSearchBoxSuggestions `
             -BlockSignInInputMethods $BlockSignInInputMethods `
             -PreferIPv4 $PreferIPv4 `
             -PreventDeviceEncryption $PreventDeviceEncryption `
@@ -10265,8 +10933,11 @@ if ($needsInteractive) {
         -CurrentSuppressServerManagerAtLogon $SuppressServerManagerAtLogon `
         -CurrentSuppressWelcomeExperience $SuppressWelcomeExperience `
         -CurrentSuppressFirstSignInAnimation $SuppressFirstSignInAnimation `
+        -CurrentDisableSpotlight $DisableSpotlight `
+        -CurrentDisableSearchBoxSuggestions $DisableSearchBoxSuggestions `
         -CurrentBlockSignInInputMethods $BlockSignInInputMethods `
         -CurrentPreferIPv4 $PreferIPv4 `
+        -CurrentCisLevel $CisLevel `
         -CurrentPreventDeviceEncryption $PreventDeviceEncryption `
         -CurrentSetVmPowerPlan $SetVmPowerPlan `
         -CurrentConfigureEdge $ConfigureEdge `
@@ -10305,8 +10976,11 @@ if ($needsInteractive) {
     $SuppressServerManagerAtLogon = $config.SuppressServerManagerAtLogon
     $SuppressWelcomeExperience = $config.SuppressWelcomeExperience
     $SuppressFirstSignInAnimation = $config.SuppressFirstSignInAnimation
+    $DisableSpotlight = $config.DisableSpotlight
+    $DisableSearchBoxSuggestions = $config.DisableSearchBoxSuggestions
     $BlockSignInInputMethods = $config.BlockSignInInputMethods
     $PreferIPv4 = $config.PreferIPv4
+    $CisLevel = [int]$config.CisLevel
     $PreventDeviceEncryption = $config.PreventDeviceEncryption
     $SetVmPowerPlan = $config.SetVmPowerPlan
     $ConfigureEdge = $config.ConfigureEdge
@@ -10433,8 +11107,11 @@ $bakeOptionLines = @(
     @{ Applies = $runHasServer; On = $SuppressServerManagerAtLogon; Text = "Server Manager at logon: suppressed";    Off = "Server Manager at logon: not suppressed" }
     @{ Applies = $runHasClient; On = $SuppressWelcomeExperience;    Text = "Welcome experience: suppressed";         Off = "Welcome experience: not suppressed" }
     @{ Applies = $runHasClient; On = $SuppressFirstSignInAnimation; Text = "First sign-in animation: suppressed";    Off = "First sign-in animation: not suppressed" }
+    @{ Applies = $runHasClient; On = $DisableSpotlight;             Text = "Windows Spotlight: turned off";          Off = "Windows Spotlight: left to Windows" }
+    @{ Applies = $runHasClient; On = $DisableSearchBoxSuggestions;  Text = "Search box suggestions: turned off";     Off = "Search box suggestions: left to Windows" }
     @{ Applies = $true;         On = $BlockSignInInputMethods;      Text = "Sign-in input methods: blocked";         Off = "Sign-in input methods: not blocked" }
     @{ Applies = $true;         On = $PreferIPv4;                   Text = "IPv4 preferred over IPv6 (IPv6 stays on)"; Off = "IPv4/IPv6 preference: Windows default" }
+    @{ Applies = ($CisLevel -gt 0); On = $true;                       Text = "CIS Benchmark: Level $CisLevel, where the image has one"; Off = "" }
     @{ Applies = $runHasEdge;   On = $ConfigureEdge;                Text = "Edge policy baseline: baked (Google search, no first run, clean new tab, required-only diagnostics)"; Off = "Edge policy baseline: not baked" }
     @{ Applies = $runHasClient; On = $PreventDeviceEncryption;      Text = "BitLocker device encryption: prevented"; Off = "BitLocker device encryption: left to Windows" }
     @{ Applies = $runHasClient; On = $SetVmPowerPlan;               Text = "Power plan: High performance, display and sleep never, hibernation off"; Off = "Power plan: Windows default" }
@@ -10520,16 +11197,46 @@ foreach ($buildSpec in $buildSpecs) {
     $goldNumber++
     Write-Log ("Gold {0} of {1}: {2} (index {3}) -> '{4}'" -f $goldNumber, $buildSpecs.Count, $goldImageId, $imageIndex, (Split-Path -Leaf $vhdPath)) -Tag "Info"
 
+    # CIS, per gold: only where a benchmark covers the image. Level 2 brings two policies
+    # along - Prefer IPv4, because the benchmark would turn IPv6 off and that rule is a
+    # standing exception (IPv4 first, IPv6 kept), and the fixed sign-in keyboard, which the
+    # benchmark sets itself - and on a client Spotlight and the welcome experience, which
+    # it turns off as well.
+    $script:CisBake = $null
+    if ($CisLevel -gt 0) {
+        if ($Target -ne "HyperV" -or -not $generalize) {
+            Write-Log "CIS Level $CisLevel not applied: it needs the HyperV target and the sysprep VM" -Tag "Warn"
+        }
+        else {
+            try { $script:CisBake = New-CisWindowsBake -ImageId $goldImageId -Level $CisLevel -EnableRdp $EnableRdp }
+            catch {
+                Write-Log "CIS: $($_.Exception.Message)" -Tag "Error"
+                $allSucceeded = $false
+                continue
+            }
+            if ($null -eq $script:CisBake) {
+                Write-Log "No CIS benchmark for '$goldImageId' - this gold is baked without" -Tag "Warn"
+            }
+        }
+    }
+    $cisLevel2 = ($null -ne $script:CisBake -and $script:CisBake.Level -ge 2)
+    $goldPreferIPv4 = $PreferIPv4 -or $cisLevel2
+    $goldBlockSignIn = $BlockSignInInputMethods -or $cisLevel2
+    $goldDisableSpotlight = $DisableSpotlight -or $cisLevel2
+    $goldSuppressWelcome = $SuppressWelcomeExperience -or $cisLevel2
+
     $ok = Invoke-ImageBuildPipeline -VhdPath $vhdPath -ImageIndex $imageIndex `
         -ImageName $imageInfo.ImageName -WimPath $wimPath -Target $Target `
         -Locale $Locale -KeyboardLayout $KeyboardLayout -UiLanguage $resolvedUi `
         -TimeZone $TimeZone -VhdSizeGB $VhdSizeGB -VhdType $VhdType -Generalize $generalize `
         -EnableRdp $EnableRdp -EnablePing $EnablePing `
         -SuppressServerManagerAtLogon $SuppressServerManagerAtLogon `
-        -SuppressWelcomeExperience $SuppressWelcomeExperience `
+        -SuppressWelcomeExperience $goldSuppressWelcome `
         -SuppressFirstSignInAnimation $SuppressFirstSignInAnimation `
-        -BlockSignInInputMethods $BlockSignInInputMethods `
-        -PreferIPv4 $PreferIPv4 `
+        -DisableSpotlight $goldDisableSpotlight `
+        -DisableSearchBoxSuggestions $DisableSearchBoxSuggestions `
+        -BlockSignInInputMethods $goldBlockSignIn `
+        -PreferIPv4 $goldPreferIPv4 `
         -PreventDeviceEncryption $PreventDeviceEncryption `
         -SetVmPowerPlan $SetVmPowerPlan `
         -ConfigureEdge $ConfigureEdge `
@@ -10543,10 +11250,12 @@ foreach ($buildSpec in $buildSpecs) {
 
     # Only the options that reach this kind of image: the client-only ones mean nothing
     # on a Server gold and the Server one nothing on a client, so neither is recorded.
-    $bakeOptions = [ordered]@{ rdp = [bool]$EnableRdp; ping = [bool]$EnablePing; blockSignInInputMethods = [bool]$BlockSignInInputMethods; preferIPv4 = [bool]$PreferIPv4; edgeBaseline = [bool]$ConfigureEdge }
+    $bakeOptions = [ordered]@{ rdp = [bool]$EnableRdp; ping = [bool]$EnablePing; blockSignInInputMethods = [bool]$goldBlockSignIn; preferIPv4 = [bool]$goldPreferIPv4; edgeBaseline = [bool]$ConfigureEdge }
     if (Test-IsClientImage -ImageName $imageInfo.ImageName) {
-        $bakeOptions["suppressWelcomeExperience"] = [bool]$SuppressWelcomeExperience
+        $bakeOptions["suppressWelcomeExperience"] = [bool]$goldSuppressWelcome
         $bakeOptions["suppressFirstSignInAnimation"] = [bool]$SuppressFirstSignInAnimation
+        $bakeOptions["disableSpotlight"] = [bool]$goldDisableSpotlight
+        $bakeOptions["disableSearchBoxSuggestions"] = [bool]$DisableSearchBoxSuggestions
         $bakeOptions["preventDeviceEncryption"] = [bool]$PreventDeviceEncryption
         $bakeOptions["vmPowerPlan"] = [bool]$SetVmPowerPlan
     }
@@ -10565,12 +11274,25 @@ foreach ($buildSpec in $buildSpecs) {
         # the deployed VM's first boot, so that is what the sidecar says.
         $manifest["localeMode"] = "first-boot"
     }
+    if ($null -ne $script:CisBake) {
+        # Level 1 or 2 is what a reader wants to know; the rest is what Build-Vms.ps1 needs
+        # to finish the job on each VM. The check's full report sits beside the sidecar.
+        $manifest["cis"] = [ordered]@{
+            benchmarkId = $script:CisBake.BenchmarkId
+            level       = $script:CisBake.Level
+            adminName   = $script:CisBake.Site.AdminName
+            guestName   = $script:CisBake.Site.GuestName
+        }
+    }
     $goldPath = Complete-GoldImage -WorkingPath $vhdPath -Target $Target -Manifest $manifest
     $goldTime = Format-Duration -Seconds $goldClock.Elapsed.TotalSeconds
     if ([string]::IsNullOrWhiteSpace($goldPath)) {
         $allSucceeded = $false
         Write-Log "Failed after ${goldTime}: '$buildDisplayName'" -Tag "Error"
         continue
+    }
+    if ($null -ne $script:CisBake) {
+        [System.IO.File]::WriteAllText("$goldPath.cis.json", $script:CisBake.Report, (New-Object System.Text.UTF8Encoding($false)))
     }
     $goldName = [System.IO.Path]::GetFileNameWithoutExtension($goldPath)
     Write-Log "Runtime ${goldName}: $goldTime" -Tag "Info"

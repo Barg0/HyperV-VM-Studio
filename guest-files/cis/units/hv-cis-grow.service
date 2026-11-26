@@ -1,0 +1,11 @@
+[Unit]
+Description=HyperV-VM-Studio: grow the CIS volumes to the disk
+ConditionPathExists=/etc/hv-cis/layout.done
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/lib/hv-cis/layout.sh grow
+
+[Install]
+WantedBy=multi-user.target

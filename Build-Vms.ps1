@@ -26,6 +26,10 @@
       servers[].builtInAdminOnly - provision no <LocalAccounts>, leaving
       Built-in\Administrator as the only account. Always on for AD-Domain-Services
       VMs (dcpromo destroys the local SAM). See Test-BuiltInAdminOnly.
+      A CIS gold (New-Vhdx -CisLevel) renames Built-in\Administrator on every VM to the
+      name in its sidecar (cis.adminName) - the account stays, its name does not.
+      servers[].passwordNeverExpires - on unless false: at first boot the local
+      admin and Built-in\Administrator are exempted from the maximum password age.
 
     Features on Demand (Server Core App Compatibility, Windows 11 RSAT):
       When the config asks for either, an interactive run offers to browse for the
@@ -1044,6 +1048,7 @@ function Get-GoldDetailLines {
     if ($Gold.Evaluation) { $traits += "EVALUATION (180 days)" }
     if ($Gold.NotGeneralized) { $traits += "NOT generalized" }
     if ($m.activation -and [string]$m.activation -ne "none") { $traits += "activation $($m.activation)" }
+    if ($m.cis -and $m.cis.level) { $traits += "CIS L$($m.cis.level)" }
     if ($m.kernel) { $traits += "kernel $($m.kernel)" }
     if ($null -ne $m.updatesApplied) { $traits += $(if ([bool]$m.updatesApplied) { "updates applied" } else { "no updates" }) }
     if ($traits.Count -gt 0) {
@@ -2378,6 +2383,89 @@ function Test-BuiltInAdminOnly {
     return $false
 }
 
+function Get-CisLinuxPasswordProblem {
+    <#
+      What a CIS gold's pam_pwquality would refuse (minlen 14, minclass 3, maxrepeat 3,
+      maxsequence 3, usercheck), in words - "" when it would take the password. The VM
+      sets it through PAM, and a refusal there leaves the account without one. The
+      dictionary check only the VM can do.
+    #>
+    param(
+        [string]$Password,
+        [string]$User
+    )
+
+    if ([string]::IsNullOrEmpty($Password)) { return "" }
+    if ($Password.Length -lt 14) { return "$($Password.Length) characters - it wants 14 at least" }
+    $classes = @(($Password -cmatch "[a-z]"), ($Password -cmatch "[A-Z]"), ($Password -match "[0-9]"), ($Password -match "[^a-zA-Z0-9]") | Where-Object { $_ }).Count
+    if ($classes -lt 3) { return "only $classes of lower case, upper case, digits and other characters - it wants 3" }
+    if ($Password -cmatch "(.)\1\1\1") { return "the same character 4 times in a row - it allows 3" }
+    for ($i = 0; $i + 3 -lt $Password.Length; $i++) {
+        $steps = @(1, 2, 3 | ForEach-Object { [int][char]$Password[$i + $_] - [int][char]$Password[$i + $_ - 1] })
+        if (@($steps | Where-Object { $_ -eq 1 }).Count -eq 3 -or @($steps | Where-Object { $_ -eq -1 }).Count -eq 3) {
+            return "the sequence '$($Password.Substring($i, 4))' - it allows 3 in a row"
+        }
+    }
+    $name = ([string]$User).Trim()
+    if ($name.Length -ge 3 -and $Password.ToLowerInvariant().Contains($name.ToLowerInvariant())) { return "it contains the user name" }
+    return ""
+}
+
+function Test-CisWindowsServer {
+    <#
+      What a Windows VM from a CIS gold needs, said before the build instead of by Windows
+      Setup failing in the guest. Returns { Fatal, Text } per finding.
+    #>
+    param(
+        [object]$Server,
+        [object]$Cis
+    )
+
+    $found = @()
+    $level = "CIS Level $([int]$Cis.level)"
+
+    # The gold enforces its account policy at OOBE already: 14 characters, three of upper
+    # case, lower case, digits and symbols, not containing the account name.
+    $user = Get-ServerLocalCredentialUser -Server $Server
+    $password = Convert-ToPlainText -Value $Server.localUserPassword
+    if (-not [string]::IsNullOrWhiteSpace($password)) {
+        $classes = @(($password -cmatch "[A-Z]"), ($password -cmatch "[a-z]"), ($password -match "\d"), ($password -match "[^A-Za-z0-9]") | Where-Object { $_ }).Count
+        if ($password.Length -lt 14 -or $classes -lt 3 -or ($user.Length -gt 2 -and $password.ToLowerInvariant().Contains($user.ToLowerInvariant()))) {
+            $found += [pscustomobject]@{ Fatal = $true; Text = "localUserPassword does not meet the gold's $level password policy: at least 14 characters, three of upper case, lower case, digits and symbols, not containing the user name" }
+        }
+    }
+
+    # The names the gold gives the built-in accounts are taken.
+    if (-not (Test-BuiltInAdminOnly -Server $Server)) {
+        foreach ($taken in @([string]$Cis.adminName, [string]$Cis.guestName)) {
+            if ($taken -and $user -eq $taken) {
+                $found += [pscustomobject]@{ Fatal = $true; Text = "localUserName '$user' is the name the $level gold gives a built-in account - pick another" }
+            }
+        }
+    }
+
+    # Windows 11: the benchmark turns VBS, HVCI and Credential Guard on at Level 1. They
+    # need a vTPM, and with fewer than 4 vCPUs the first sign-in is slow enough for OOBE
+    # to give up.
+    if ([string]$Cis.benchmarkId -eq "w11sa") {
+        if (-not [bool]$Server.enableVtpm) {
+            $found += [pscustomobject]@{ Fatal = $true; Text = "is built from a Windows 11 $level gold, which turns on VBS and Credential Guard - enableVtpm must be on" }
+        }
+        if ([int]$Server.cpuCount -lt 4) {
+            $found += [pscustomobject]@{ Fatal = $false; Text = "is built from a Windows 11 $level gold (VBS, HVCI, Credential Guard) with $([int]$Server.cpuCount) vCPU - below 4 the first sign-in can run into OOBE's timeout" }
+        }
+    }
+
+    # Stand-alone benchmarks: local policy, for machines that are no domain members.
+    if ($Server.windowsFeatures -and (@($Server.windowsFeatures) -contains "AD-Domain-Services")) {
+        $found += [pscustomobject]@{ Fatal = $false; Text = "installs AD DS on a $level gold - the benchmark is the Stand-alone one, not the one for domain controllers" }
+    }
+    return $found
+}
+
+# Server name -> the built-in Administrator's name on a VM from a CIS gold.
+$script:CisAdminNameByServer = @{}
+
 function Get-ServerLocalCredentialUser {
     <#
       Account name Build-Vms uses for PowerShell Direct into a freshly built guest.
@@ -2385,6 +2473,10 @@ function Get-ServerLocalCredentialUser {
     param([object]$Server)
 
     if (Test-BuiltInAdminOnly -Server $Server) {
+        # A CIS gold renames it on each VM (2.3.1.3); Set-OfflineGuestProvisionPayload read
+        # the new name off this VM's own disk.
+        $renamed = $script:CisAdminNameByServer[[string]$Server.name]
+        if (-not [string]::IsNullOrWhiteSpace($renamed)) { return $renamed }
         return "Administrator"
     }
     $user = [string]$Server.localUserName
@@ -3957,6 +4049,19 @@ function Set-OfflineGuestProvisionPayload {
         $sharedDiskCount = @(Select-VhdSetsForServers -VhdSets @($script:ConfigRoot.vhdSets) -Servers @($Server)).Count
     }
 
+    # A CIS gold says so on its own disk (New-Vhdx's Copy-CisBundleToImage): the engine, the
+    # rules and gold.json stay in C:\Windows\hv-cis for exactly this.
+    $cis = $null
+    $cisGoldInfo = Join-Path -Path $OsRoot -ChildPath "Windows\hv-cis\gold.json"
+    if (Test-Path -LiteralPath $cisGoldInfo) {
+        $cis = Get-Content -LiteralPath $cisGoldInfo -Raw | ConvertFrom-Json
+        $script:CisAdminNameByServer[[string]$Server.name] = [string]$cis.adminName
+    }
+
+    # On unless the config says false. The answer file's LocalAccount has no setting for
+    # it, and the built-in Administrator is no LocalAccount at all - so the guest sets it.
+    $passwordNeverExpires = ($false -ne $Server.passwordNeverExpires)
+
     # Adapter renaming counts: Hyper-V device naming never touches the guest's connection
     # names, so without this pass even a VM with no features, disks or Arc still comes up
     # calling its NICs Ethernet, Ethernet 2, ...
@@ -3966,7 +4071,9 @@ function Set-OfflineGuestProvisionPayload {
                   ($dataDiskJobs.Count -gt 0) -or
                   (@($NicPlan).Count -gt 0) -or
                   ($null -ne $arc) -or
-                  ($null -ne $deferredJoin)
+                  ($null -ne $deferredJoin) -or
+                  ($null -ne $cis) -or
+                  $passwordNeverExpires
 
     $scriptsDir = Join-Path -Path $OsRoot -ChildPath "Windows\Setup\Scripts"
     $guestProvisionDir = Join-Path -Path $scriptsDir -ChildPath "GuestProvision"
@@ -4031,6 +4138,9 @@ function Set-OfflineGuestProvisionPayload {
         # The VM card's Extras and Applications (WinGet). GuestProvision turns VBS on for
         # Hotpatch and installs each app machine-wide; neither is ever fatal there.
         hotpatchReady           = [bool]$Server.hotpatchReady
+        # Both accounts the answer file gave the password to: this one and RID 500.
+        passwordNeverExpires    = $passwordNeverExpires
+        localUserName           = $(if (Test-BuiltInAdminOnly -Server $Server) { "" } else { Get-ServerLocalCredentialUser -Server $Server })
         wingetApps              = @(@($Server.wingetApps) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object {
                 @{ id = ([string]$_).Trim() }
             })
@@ -4114,11 +4224,37 @@ cscript //nologo %windir%\system32\slmgr.vbs /dli >> $activationLog 2>&1
     # cmd never tries to read a line from a file that is gone - deleting it from
     # GuestProvision.ps1 instead would do exactly that. GuestProvision removes its own
     # folder after a successful run.
+    # CIS, the per-VM part. Before GuestProvision: the benchmark once more, because
+    # generalize reset the built-in accounts' names and OOBE changed a few values on the
+    # way. After it: a SYSTEM task for the one value that has to wait for OOBE to be over
+    # (CisFinal.ps1 says why), which also checks the VM and writes its report to
+    # C:\ProgramData\VmDeployLogs\cis-report.json.
+    $cisBeforeLines = ""
+    $cisAfterLines = ""
+    if ($null -ne $cis) {
+        $cisDir = "C:\Windows\hv-cis"
+        $cisArgs = "-Benchmark $([string]$cis.benchmarkId) -Level $([int]$cis.level)"
+        $cisLog = '"%ProgramData%\VmDeployLogs\Cis.log"'
+        $cisBeforeLines = @"
+if not exist "%ProgramData%\VmDeployLogs" mkdir "%ProgramData%\VmDeployLogs"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $cisDir\hv-cis.ps1 fix $cisArgs -Phase vm -Exceptions $cisDir\exceptions >> $cisLog 2>&1
+
+"@
+        $cisAfterLines = @"
+schtasks.exe /Create /TN VmDeploy-CisFinal /SC ONSTART /RU SYSTEM /RL HIGHEST /F /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -File $cisDir\CisFinal.ps1 $cisArgs" >> $cisLog 2>&1
+schtasks.exe /Run /TN VmDeploy-CisFinal >> $cisLog 2>&1
+
+"@
+        if (-not $Refresh) {
+            Write-Log "CIS Level $([int]$cis.level) ($([string]$cis.benchmarkId)): applied again at first boot, Built-in\Administrator becomes '$([string]$cis.adminName)'" -Tag "Run"
+        }
+    }
+
     $setupCmd = @"
 @echo off
-$($licenseLines)REM GuestProvision - runs after specialize; a deferred domain join is registered here, not done here
+$($licenseLines)$($cisBeforeLines)REM GuestProvision - runs after specialize; a deferred domain join is registered here, not done here
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0GuestProvision\GuestProvision.ps1" >nul 2>&1
-(goto) 2>nul & del "%~f0"
+$($cisAfterLines)(goto) 2>nul & del "%~f0"
 "@
     [System.IO.File]::WriteAllText((Join-Path -Path $scriptsDir -ChildPath "SetupComplete.cmd"), $setupCmd, $utf8NoBom)
     if ($Refresh) {
@@ -4433,7 +4569,12 @@ function Get-LinuxDomainJoinCommands {
            permits every domain user, so an empty list means "leave that alone" rather
            than "permit nobody".
     #>
-    param([object]$DomainJoin, [string]$Family)
+    param(
+        [object]$DomainJoin,
+        [string]$Family,
+        # A VM from a CIS gold: what the join changed is brought back under the benchmark.
+        [bool]$Cis = $false
+    )
 
     $commands = New-Object System.Collections.Generic.List[string]
 
@@ -4492,6 +4633,12 @@ function Get-LinuxDomainJoinCommands {
     # services' line") - three errors in the provisioning boot's journal on every VM.
     if (([string]$Family).Trim().ToLowerInvariant() -eq "debian") {
         [void]$commands.Add("systemctl disable --now sssd-nss.socket sssd-pam.socket sssd-pam-priv.socket sssd-pac.socket 2>/dev/null; true")
+    }
+    # A CIS Level 2 Debian or Ubuntu VM denies outgoing traffic (UFW) but DNS, NTP and the
+    # mirrors: realmd cannot reach the domain's LDAP and Kerberos ("Can't contact LDAP
+    # server"). The AD client ports go out; the benchmark leaves outbound rules to the site.
+    if ($Cis -and ([string]$Family).Trim().ToLowerInvariant() -eq "debian") {
+        [void]$commands.Add("if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then for p in 88/tcp 88/udp 389/tcp 389/udp 464/tcp 464/udp 636/tcp 3268/tcp 3269/tcp; do ufw allow out `$p comment 'hyperv-vm-studio domain join' >/dev/null; done; echo UFW-AD-OUT; fi")
     }
     [void]$commands.Add('i=0; until [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ] || [ $i -ge 90 ]; do sleep 1; i=$((i+1)); done; echo "TIME-SYNC $(timedatectl show -p NTPSynchronized --value 2>/dev/null) after ${i}s"')
 
@@ -4669,6 +4816,34 @@ function Get-LinuxDomainJoinCommands {
         [void]$commands.Add($permit)
     }
 
+    if ($Cis) {
+        # openSUSE: pam-config drops use_authtok off pam_pwhistory when the join rewrites PAM.
+        if (([string]$Family).Trim().ToLowerInvariant() -eq "suse") {
+            [void]$commands.Add('f=/etc/pam.d/common-password; grep -Eq "^password\s.*pam_pwhistory\.so" $f && ! grep -Eq "pam_pwhistory\.so.*use_authtok" $f && pam-config -a --pwhistory --pwhistory-use_authtok; true')
+        }
+        # sshd refuses whom AllowGroups does not name, before PAM ever asks sssd: the groups
+        # that may log in (every domain user when no list was given) and the sudo groups, by
+        # the name the joined machine gives them - sshd compares case-sensitively.
+        $sshGroups = @($loginNames)
+        if ($sshGroups.Count -eq 0) { $sshGroups = @(ConvertTo-LinuxGroupName -Group "domain users" -Domain $domain) }
+        foreach ($group in @($DomainJoin.sudoGroups)) {
+            $name = ConvertTo-LinuxGroupName -Group $group -Domain $domain
+            if (-not [string]::IsNullOrWhiteSpace($name) -and $sshGroups -notcontains $name) { $sshGroups += $name }
+        }
+        $allow = 'f=/etc/hv-cis/ssh-groups; : > $f; chmod 0600 $f; '
+        foreach ($name in $sshGroups) {
+            $allow += 'n=$(getent group ' + (ConvertTo-ShellSingleQuoted -Value $name) + ' | cut -d: -f1); if [ -n "$n" ]; then echo "$n" >> $f; else echo ' +
+                (ConvertTo-ShellSingleQuoted -Value "SSH-GROUP-UNRESOLVED $name") + '; fi; '
+        }
+        # What the join's packages brought along comes back under the benchmark too: the PAM
+        # rules (the join rewrites PAM), sssd's AppArmor profile, new log files, setuid
+        # helpers - their audit rules load at the next boot, which the provisioning
+        # power-off and the first start give the VM.
+        $allow += 'ids=$(/usr/local/sbin/hv-cis list | awk -F"\t" ''$1 ~ /^5\.3\./ || $5 ~ /^(sshd-login-limited-to-allowed-groups|apparmor-every-profile-enforcing|log-files-in-var-log-restricted|audit-use-of-suid-sgid-programs)$/ { print $1 }'' | paste -sd,); ' +
+            '/usr/local/sbin/hv-cis fix --level "$(cat /etc/hv-cis/level)" --exceptions /etc/hv-cis/exceptions --only "$ids" | grep -E "^CIS-FIX-(FAILED|DONE)" | sed "s/^CIS-FIX/DOMAIN-CIS-FIX/"'
+        [void]$commands.Add($allow)
+    }
+
     return $commands.ToArray()
 }
 
@@ -4695,7 +4870,9 @@ function Get-CloudInitUserData {
         # Distro as well as Family, because they answer different questions: Fedora and
         # Rocky share the rhel family and package manager, and exactly one of them has
         # an Azure Arc agent.
-        [string]$Distro
+        [string]$Distro,
+        # The gold's CIS level (its sidecar's cis.level), 0 for a gold baked without.
+        [int]$CisLevel = 0
     )
 
     $userName = ([string]$Server.localUserName).Trim()
@@ -4859,14 +5036,17 @@ function Get-CloudInitUserData {
     $adminGroup = if (([string]$Family).Trim().ToLowerInvariant() -in @("rhel", "arch", "suse")) { "wheel" } else { "sudo" }
     [void]$lines.Add("    groups: [$adminGroup]")
     [void]$lines.Add("    shell: /bin/bash")
-    [void]$lines.Add("    sudo: 'ALL=(ALL) NOPASSWD:ALL'")
+    # A CIS gold asks for the password on sudo (5.2.4) - which is why every VM gets one.
+    [void]$lines.Add("    sudo: '" + $(if ($CisLevel -gt 0) { "ALL=(ALL) ALL" } else { "ALL=(ALL) NOPASSWD:ALL" }) + "'")
     [void]$lines.Add("    lock_passwd: false")
     if (-not [string]::IsNullOrWhiteSpace($sshKey)) {
         [void]$lines.Add("    ssh_authorized_keys:")
         [void]$lines.Add("      - " + (ConvertTo-YamlSingleQuoted -Value $sshKey))
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($password)) {
+    # A CIS gold gets it through PAM instead (runcmd below), so the gold's own password
+    # policy judges it and pam_unix hashes it the gold's way.
+    if ($CisLevel -eq 0 -and -not [string]::IsNullOrWhiteSpace($password)) {
         [void]$lines.Add("chpasswd:")
         [void]$lines.Add("  expire: false")
         [void]$lines.Add("  users:")
@@ -4877,6 +5057,12 @@ function Get-CloudInitUserData {
     # Stated out loud, and outside the password block: cloud-init's own default differs
     # between images, so the seed says what it wants rather than inheriting an answer.
     [void]$lines.Add("ssh_pwauth: true")
+    if ($CisLevel -gt 0 -and ([string]$Family).Trim().ToLowerInvariant() -eq "debian") {
+        # The gold's apt sources are the benchmark's (https, Signed-By); cloud-init would
+        # render its own http ones for the new instance.
+        [void]$lines.Add("apt:")
+        [void]$lines.Add("  preserve_sources_list: true")
+    }
 
     if ($packages.Count -gt 0) {
         [void]$lines.Add("package_update: true")
@@ -4888,11 +5074,37 @@ function Get-CloudInitUserData {
     # `runcmd:` in the same document silently replaces the first.
     $runCommands = New-Object System.Collections.Generic.List[string]
 
+    if ($CisLevel -gt 0) {
+        if (-not [string]::IsNullOrWhiteSpace($password)) {
+            # PASSWORD-FAILED is the policy's refusal; the account then has no password.
+            # The preflight checks the same policy before the build.
+            [void]$runCommands.Add("if printf '%s:%s\n' " + (ConvertTo-ShellSingleQuoted -Value $userName) + " " + (ConvertTo-ShellSingleQuoted -Value $password) +
+                ' | chpasswd 2>/run/pw.err; then echo PASSWORD-SET; else echo "PASSWORD-FAILED $(tr "\n" " " </run/pw.err | head -c 300)"; fi; rm -f /run/pw.err')
+        }
+        $listenAddress = ([string]$Server.ipAddress).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($listenAddress)) {
+            # Where the benchmark has the rule: sshd bound to the VM's own address - a gold
+            # has none. sshd -t first. Bound to one address, sshd can no longer start before
+            # the network has it: it waits for network-online and retries, and a socket-
+            # activated one (Ubuntu 24.04's ssh.socket) may bind before the address exists
+            # (FreeBind) - otherwise SSH is gone after a reboot.
+            $ip = ConvertTo-ShellSingleQuoted -Value $listenAddress
+            [void]$runCommands.Add(
+                "if /usr/local/sbin/hv-cis list 2>/dev/null | grep -q 'sshd-listen-address`$'; then f=/etc/ssh/sshd_config.d/01-hv-cis-listen.conf; " +
+                "(umask 077; printf 'ListenAddress %s\n' $ip > `$f); if sshd -t 2>/dev/null; then " +
+                "for u in ssh.service sshd.service; do systemctl cat `$u >/dev/null 2>&1 || continue; mkdir -p /etc/systemd/system/`$u.d; " +
+                "printf '[Unit]\nWants=network-online.target\nAfter=network-online.target\n[Service]\nRestart=on-failure\nRestartSec=5\n' > /etc/systemd/system/`$u.d/10-hv-cis-listen.conf; done; " +
+                "if systemctl cat ssh.socket >/dev/null 2>&1; then mkdir -p /etc/systemd/system/ssh.socket.d; printf '[Socket]\nFreeBind=yes\n' > /etc/systemd/system/ssh.socket.d/10-hv-cis-listen.conf; fi; " +
+                "systemctl daemon-reload; if systemctl is-active --quiet ssh.socket; then systemctl restart ssh.socket; else systemctl reload ssh sshd 2>/dev/null; fi; " +
+                "echo SSH-LISTEN-OK $ip; else rm -f `$f; echo SSH-LISTEN-FAILED; fi; fi")
+        }
+    }
+
     # Last, and after the packages that cloud-init installs earlier in this same file:
     # realm join cannot run until realmd exists, and the locale work above has no
     # opinion about any of it.
     if ($null -ne $domainJoin) {
-        foreach ($command in @(Get-LinuxDomainJoinCommands -DomainJoin $domainJoin -Family $Family)) {
+        foreach ($command in @(Get-LinuxDomainJoinCommands -DomainJoin $domainJoin -Family $Family -Cis ($CisLevel -gt 0))) {
             [void]$runCommands.Add($command)
         }
     }
@@ -5003,11 +5215,19 @@ function Get-CloudInitNetworkConfig {
     #>
     param(
         [object]$Server,
-        [string]$MacAddress
+        [string]$MacAddress,
+        # A CIS gold of the Debian family: systemd-networkd has an RA client of its own,
+        # whatever the kernel's accept_ra says, so the file is written for DHCP too.
+        [bool]$NoRouterAdvertisements = $false
     )
 
     $ipAddress = ([string]$Server.ipAddress).Trim()
-    if ([string]::IsNullOrWhiteSpace($ipAddress)) { return "" }
+    if ([string]::IsNullOrWhiteSpace($ipAddress)) {
+        if (-not $NoRouterAdvertisements) { return "" }
+        $dhcpMac = Format-MacWithColons -MacAddress $MacAddress
+        $match = if ([string]::IsNullOrWhiteSpace($dhcpMac)) { "      name: 'e*'" } else { "      macaddress: '$dhcpMac'" }
+        return (@("version: 2", "ethernets:", "  primary:", "    match:", $match, "    accept-ra: false", "    dhcp4: true") -join "`n") + "`n"
+    }
 
     $prefix = 24
     if ($Server.prefixLength) { $prefix = [int]$Server.prefixLength }
@@ -5041,6 +5261,7 @@ function Get-CloudInitNetworkConfig {
         # gets its MAC from Get-VmNicMacForUnattend, which pins one before reading it.
         [void]$lines.Add("      name: 'e*'")
     }
+    if ($NoRouterAdvertisements) { [void]$lines.Add("    accept-ra: false") }
     [void]$lines.Add("    dhcp4: false")
     [void]$lines.Add("    dhcp6: false")
     [void]$lines.Add("    addresses: ['$ipAddress/$prefix']")
@@ -5580,6 +5801,8 @@ function Set-LinuxProvisioning {
     # Empty for a gold built before the sidecar recorded a distro; every check on
     # it asks "is this one particular distribution", so empty simply answers no.
     $distro = ""
+    # The gold's CIS level, 0 for a gold baked without.
+    $goldCisLevel = 0
 
     if (-not [string]::IsNullOrWhiteSpace($GoldPath)) {
         $manifestPath = "$GoldPath.json"
@@ -5588,6 +5811,7 @@ function Set-LinuxProvisioning {
                 $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
                 if ($manifest.family)         { $family   = [string]$manifest.family }
                 if ($manifest.distro)         { $distro   = [string]$manifest.distro }
+                if ($manifest.cis -and $manifest.cis.level) { $goldCisLevel = [int]$manifest.cis.level }
             }
             catch {
                 Write-Log "Could not read the gold manifest '$manifestPath': $($_.Exception.Message)" -Tag "Warn"
@@ -5595,10 +5819,14 @@ function Set-LinuxProvisioning {
         }
     }
 
+    if ($goldCisLevel -gt 0) {
+        Write-Log "CIS Level $goldCisLevel gold: sudo asks for the password, and the password goes through the gold's policy" -Tag "Info"
+    }
     $userData = Get-CloudInitUserData -Server $Server -Defaults $Defaults -HostName $HostName `
-        -Family $family -Distro $distro
+        -Family $family -Distro $distro -CisLevel $goldCisLevel
     $metaData = Get-CloudInitMetaData -HostName $HostName
-    $networkConfig = Get-CloudInitNetworkConfig -Server $Server -MacAddress $NicMacAddress
+    $networkConfig = Get-CloudInitNetworkConfig -Server $Server -MacAddress $NicMacAddress `
+        -NoRouterAdvertisements ($goldCisLevel -gt 0 -and ([string]$family).Trim().ToLowerInvariant() -eq "debian")
 
     if ([string]::IsNullOrWhiteSpace($networkConfig)) {
         Write-Log "No static address for '$HostName' - DHCP" -Tag "Info"
@@ -8662,6 +8890,17 @@ function Invoke-BuildPreflight {
             }
             if ($goldRecord.Manifest -and [bool]$goldRecord.Manifest.requiresTpm -and -not [bool]$server.enableVtpm) {
                 $warnings.Add("$label gold $($goldRecord.Id) expects a TPM but enableVtpm is off - BitLocker and Windows Hello will not work")
+            }
+            if ($goldRecord.Manifest -and $goldRecord.Manifest.cis -and -not (Test-IsLinuxServer -Server $server)) {
+                foreach ($problem in @(Test-CisWindowsServer -Server $server -Cis $goldRecord.Manifest.cis)) {
+                    if ($problem.Fatal) { $errors.Add("$label $($problem.Text)") } else { $warnings.Add("$label $($problem.Text)") }
+                }
+            }
+            if ($goldRecord.Manifest -and $goldRecord.Manifest.cis -and (Test-IsLinuxServer -Server $server)) {
+                $refusal = Get-CisLinuxPasswordProblem -Password (Convert-ToPlainText -Value $server.localUserPassword) -User ([string]$server.localUserName)
+                if ($refusal) {
+                    $errors.Add("$label localUserPassword would be refused by the gold's CIS Level $([int]$goldRecord.Manifest.cis.level) password policy: $refusal")
+                }
             }
         }
         catch {

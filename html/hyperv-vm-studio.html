@@ -5146,7 +5146,26 @@ function createVhdSet() {
   };
 }
 
+/* A gold baked with CIS sets a VM's password through its own policy (Linux: pam_pwquality,
+   maxrepeat 3 and maxsequence 3), and a refused password leaves the account without one.
+   A run or a sequence of 4 is rare in a random draw; drawn again when it happens, so a
+   generated password passes on any gold. */
+function passwordHasRun(p) {
+  if (/(.)\1\1\1/.test(p)) return true;
+  for (let i = 0; i + 3 < p.length; i++) {
+    const d = [1, 2, 3].map(k => p.charCodeAt(i + k) - p.charCodeAt(i + k - 1));
+    if (d.every(x => x === 1) || d.every(x => x === -1)) return true;
+  }
+  return false;
+}
 function generateLocalPassword(length) {
+  for (let n = 0; n < 50; n++) {
+    const pw = drawPassword(length);
+    if (!passwordHasRun(pw)) return pw;
+  }
+  return drawPassword(length);
+}
+function drawPassword(length) {
   const len = length || 32;
   // Ambiguous banned: I l 1 O 0 | ` ' " \
   const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -5590,6 +5609,7 @@ function buildConfig() {
          so it comes back when the toggle goes off; the config just does not carry it. */
       localUserName: isBuiltInAdminOnly(s) ? undefined : s.localUserName,
       localUserPassword: s.localUserPassword,
+      passwordNeverExpires: isLinuxImage(findImage(s.imageId)) ? undefined : s.passwordNeverExpires !== false,
       builtInAdminOnly: isBuiltInAdminOnly(s),
       ipAddress: s.ipAddress,
       prefixLength: Number(s.prefixLength) || 24,
@@ -8123,6 +8143,9 @@ function renderServerCard(s) {
   const localOpen = isNestedOpen(s._id + "-local", true);
   const cpuOpen = isNestedOpen(s._id + "-cpu", true);
   const cpuAdvOpen = isNestedOpen(s._id + "-cpuadv", false);
+  const localAdvOpen = isNestedOpen(s._id + "-localadv", false);
+  /* On unless switched off: a design saved before the toggle has no value. */
+  const pwNeverExpires = s.passwordNeverExpires !== false;
   const netOpen = isNestedOpen(s._id + "-net", true);
   const autoStartOpen = isNestedOpen(s._id + "-autostart", false);
   const disksOpen = isNestedOpen(s._id + "-disks", false);
@@ -8333,6 +8356,19 @@ function renderServerCard(s) {
                 <span class="hint">${passwordLength()} chars · length set in General Settings</span>`;
               })())}
           </div>
+          ${isLinux ? "" : `
+          <div class="section collapsible ${localAdvOpen ? "" : "collapsed"}">
+            <div class="section-head" data-nested="${esc(s._id)}-localadv">
+              <span class="section-chevron">${chevron()}</span>
+              <img src="${iconSrc("security.svg")}"> Additional account options
+              <span class="section-meta">${pwNeverExpires ? "Password never expires" : "Password expires"}</span>
+            </div>
+            <div class="section-body">
+              <div style="margin-top:12px">
+                ${toggle(`data-s="${esc(s._id)}" data-k="passwordNeverExpires"`, `Password never expires${infoTip("Password never expires", "On: the account is exempt from the maximum password age. Off: Windows asks for a new password once that age is reached - 42 days by default - and a VM nobody signs in to interactively then refuses the old one.")}`, pwNeverExpires)}
+              </div>
+            </div>
+          </div>`}
           ${!isLinux ? "" : `
           <div class="grid-1" style="margin-top:12px">
             ${field("SSH authorized key", (() => {
@@ -11927,7 +11963,7 @@ document.getElementById("main").addEventListener("input", e => {
   }
   // Both re-render (warning banner / delay fields appear) — the change handler owns them.
   if (k === "nestedVirtualization" || k === "automaticStartEnabled" || k === "automaticStartAction") return;
-  if (k === "hotpatchReady" || k === "wingetEnabled") return;
+  if (k === "hotpatchReady" || k === "wingetEnabled" || k === "passwordNeverExpires") return;
   if (k === "automaticStartDelay") {
     s.automaticStartDelay = Math.max(0, Math.floor(Number(e.target.value) || 0));
     return;
@@ -12224,6 +12260,7 @@ document.getElementById("main").addEventListener("change", e => {
       if (k === "nestedVirtualization") { s.nestedVirtualization = nestedVirtRequired(s) || e.target.checked; scheduleRender(); return; }
       // Both re-render: Hotpatch locks Secure Boot on, WinGet shows its list.
       if (k === "hotpatchReady" || k === "wingetEnabled") { s[k] = e.target.checked; scheduleRender(); return; }
+      if (k === "passwordNeverExpires") { s.passwordNeverExpires = e.target.checked; scheduleRender(); return; }
       if (k === "djDeferred") {
         s.domainJoin = s.domainJoin || { enabled: false, accountId: "", ouPath: "", mode: null };
         s.domainJoin.mode = e.target.checked ? "deferred" : "specialize";

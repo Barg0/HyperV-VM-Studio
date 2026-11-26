@@ -1,0 +1,12 @@
+{
+  "windows": {
+    "legalNoticeCaption": "Authorized use only",
+    "legalNoticeText": "Authorized use only. Activity on this system is monitored and recorded.",
+    "adminName": "overseer",
+    "guestName": "dweller"
+  },
+  "linux": {
+    "banner": "Authorized use only. Activity on this system is monitored and recorded.",
+    "ntp": ""
+  }
+}

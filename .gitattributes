@@ -1,0 +1,3 @@
+# The CIS bundle and the bake helper run in Linux guests: LF, whatever the checkout.
+guest-files/cis/** text eol=lf
+*.sh text eol=lf

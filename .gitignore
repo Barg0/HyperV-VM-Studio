@@ -1,2 +1,4 @@
 .claude/
 logs/
+toolbox/Import-CisBundle.ps1
+toolbox/New-LocaleCatalog.ps1
