@@ -1740,8 +1740,9 @@ function Move-VmIntoPlace {
     catch {
         # A clustered VM's move can end in "The Update-ClusterVirtualMachineConfiguration
         # command could not be completed" with every file moved: Hyper-V's own last step,
-        # telling the cluster, is what failed (always, on a workgroup cluster - hv-01,
-        # 2026-11-27, VM off or running, and the cluster's record was right each time).
+        # telling the cluster, is what failed. It opens the cluster by name, and a name
+        # that does not resolve - a workgroup cluster without a DNS record, hv-01 on
+        # 2026-11-27 - fails it every time; the cluster's own record was right each time.
         # That is not a failed move. The cluster is told again below, and whether the VM
         # is where it belongs is checked there as for any other.
         $refreshOnly = $p.Clustered -and ("$($_.Exception.Message)" -match "Update-ClusterVirtualMachineConfiguration")

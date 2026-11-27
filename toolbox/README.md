@@ -86,9 +86,10 @@ the folder names the host's defaults have under their own volume. Nothing crosse
 volume to another unless `-VmPath` / `-VhdPath` name the one place everything belongs. A VM
 on another node is moved through that node, which needs its files on shared volumes; one
 with files on that node's own disks is reported, and sorted by running the script there.
-Hyper-V may end a clustered VM's move saying it could not update the cluster's
-configuration although every file moved; the script tells the cluster itself and checks
-the result.
+Hyper-V ends a clustered VM's move saying it could not update the cluster's configuration,
+although every file moved, when the cluster's name does not resolve in DNS; the script
+tells the cluster itself and checks the result. The cure is a DNS record for the cluster
+name.
 
 Left alone, and reported why: VMs with checkpoints, shared disks (VHD Sets and any disk
 attached to more than one VM), pass-through disks, and differencing parents — only the

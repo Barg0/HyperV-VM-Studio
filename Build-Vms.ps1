@@ -5756,8 +5756,17 @@ function Complete-LinuxFirstBoot {
         Write-Log "Detached the seed disk from '$VmName'" -Tag "Run"
     }
     catch {
-        Write-Log "Could not detach the seed disk from '$VmName': $($_.Exception.Message)" -Tag "Error"
-        return $false
+        # On a clustered VM Hyper-V detaches the disk and then tells the cluster; when the
+        # second half fails the cmdlet throws although the disk is off the VM (hv-01,
+        # 2026-11-27: the cluster's own name did not resolve). What counts here is whether
+        # the seed is still attached - it holds the password, and stopping now left it on
+        # disk.
+        $stillAttached = @(Get-VMHardDiskDrive -VMName $VmName -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $SeedPath }).Count -gt 0
+        if ($stillAttached) {
+            Write-Log "Could not detach the seed disk from '$VmName': $($_.Exception.Message)" -Tag "Error"
+            return $false
+        }
+        Write-Log "Seed disk detached from '$VmName', but Hyper-V could not update the cluster: $($_.Exception.Message)" -Tag "Warn"
     }
 
     # Hyper-V holds the file for a moment after detaching it; this helper exists for
