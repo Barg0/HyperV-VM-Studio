@@ -21,8 +21,15 @@
     Hyper-V Manager's "Move..." runs. Folders left empty behind are removed, never a host
     default folder or a drive root.
 
+    On a failover cluster it looks at every node's VMs, clustered ones included, and
+    sorts each part where it already lives: a configuration or disk on a Cluster Shared
+    Volume stays on that volume, in <volume>\<vm folder>\<name>\ and
+    <volume>\<vhd folder>\<name>\ - the folder names the host's defaults have. Nothing
+    crosses from one volume to another unless -VmPath / -VhdPath say where everything
+    belongs. A VM on another node is moved through that node; its files have to be on
+    shared volumes for that.
+
     Left alone, and said why:
-      clustered VMs            storage on a cluster is the cluster's to move
       VMs with checkpoints     the .avhdx chain belongs to the checkpoint tree
       shared disks (.vhds)     VHD Sets, and any disk attached to more than one VM
       pass-through disks       there is no file to move
@@ -223,6 +230,11 @@ function Format-LogPathsForConsole {
                 return $trimmed.Substring($rootTrimmed.Length + 1)
             }
         }
+
+        # On a Cluster Shared Volume the volume is the part that says where something is:
+        # C:\ClusterStorage\csv-02\vms\web-01 reads as csv-02\vms\web-01, never as
+        # C:\...\vms\web-01, which is the same text for every volume.
+        if ($trimmed -match '^[A-Za-z]:\\ClusterStorage\\(?<rest>.+)$') { return $Matches["rest"] }
 
         # A UNC path has to keep its two leading slashes: \\nas01\golds is a server and
         # a share, and nas01\golds is a folder somewhere quite different.
@@ -1353,6 +1365,62 @@ $script:shutdownTimeoutSeconds = 360
 # The Guest Service Shutdown integration component, by id - its Name is localized.
 $script:shutdownServiceId = "9F8233AC-BE49-4C79-8EE3-E7E1985B2077"
 
+function Get-ClusterContext {
+    # What this host is part of: the nodes that are up and the Cluster Shared Volumes'
+    # roots (C:\ClusterStorage\<volume>). A host in no cluster is one node, no volumes.
+    $context = [pscustomobject]@{ IsCluster = $false; Name = ""; Nodes = @([string]$env:COMPUTERNAME); VolumeRoots = @(); VolumeFree = @{} }
+    if (-not (Get-Command -Name Get-Cluster -ErrorAction SilentlyContinue)) { return $context }
+    try {
+        $cluster = Get-Cluster -ErrorAction Stop
+        $context.Nodes = @(Get-ClusterNode -ErrorAction Stop | Where-Object { [string]$_.State -eq "Up" } | ForEach-Object { [string]$_.Name })
+        foreach ($volume in @(Get-ClusterSharedVolume -ErrorAction Stop)) {
+            $root = ([string]$volume.SharedVolumeInfo.FriendlyVolumeName).TrimEnd('\')
+            if ([string]::IsNullOrWhiteSpace($root)) { continue }
+            $context.VolumeRoots += $root
+            $context.VolumeFree[(Get-PathKey $root)] = [int64]$volume.SharedVolumeInfo.Partition.FreeSpace
+        }
+        $context.Name = [string]$cluster.Name
+        $context.IsCluster = $true
+    }
+    catch { }
+    return $context
+}
+
+function Get-VolumeRootOf {
+    # The Cluster Shared Volume a path is on, "" when it is on none.
+    param([string]$Path)
+    $key = Get-PathKey $Path
+    if (-not $key) { return "" }
+    foreach ($root in $script:cluster.VolumeRoots) {
+        $rootKey = Get-PathKey $root
+        if ($key -eq $rootKey -or $key.StartsWith($rootKey + "\")) { return $root }
+    }
+    return ""
+}
+
+function Test-IsThisNode {
+    param([string]$Node)
+    return ([string]::IsNullOrWhiteSpace($Node) -or (($Node -split '\.')[0] -eq [string]$env:COMPUTERNAME))
+}
+
+function Get-VmNow {
+    # The VM as it is this moment, asked from the node it lives on.
+    param([string]$Id, [string]$Node)
+    if (Test-IsThisNode -Node $Node) { return (Get-VM -Id $Id -ErrorAction SilentlyContinue) }
+    return (Get-VM -Id $Id -ComputerName $Node -ErrorAction SilentlyContinue)
+}
+
+function Get-RootFor {
+    # Where a part belongs: on its own Cluster Shared Volume when it is on one and the
+    # layout is per volume, under the one root otherwise.
+    param([string]$Path, [string]$Default, [string]$Relative, [bool]$PerVolume)
+    if ($PerVolume) {
+        $volume = Get-VolumeRootOf -Path $Path
+        if ($volume) { return (Join-Path -Path $volume -ChildPath $Relative) }
+    }
+    return $Default
+}
+
 function Get-PlacementRoots {
     # The two roots every VM belongs under: the parameters when given, else the
     # Hyper-V host's own defaults - the same fallback Build-Vms.ps1 uses for a blank
@@ -1365,7 +1433,20 @@ function Get-PlacementRoots {
         if ([string]::IsNullOrWhiteSpace($vhdRoot)) { $vhdRoot = [string]$h.VirtualHardDiskPath }
     }
     if ([string]::IsNullOrWhiteSpace($vhdRoot)) { $vhdRoot = $vmRoot }
-    return [pscustomobject]@{ VmRoot = $vmRoot.TrimEnd('\'); VhdRoot = $vhdRoot.TrimEnd('\') }
+    $vmRoot = $vmRoot.TrimEnd('\'); $vhdRoot = $vhdRoot.TrimEnd('\')
+
+    # Per volume on a cluster, unless someone named the one place everything belongs.
+    # The folder names under each volume are the ones the defaults have under theirs
+    # (C:\ClusterStorage\csv-01\vms -> "vms"), or their last part when the defaults are
+    # on no shared volume.
+    $perVolume = ($script:cluster.VolumeRoots.Count -gt 0) -and [string]::IsNullOrWhiteSpace([string]$VmPath) -and [string]::IsNullOrWhiteSpace([string]$VhdPath)
+    $relative = {
+        param([string]$Root)
+        $volume = Get-VolumeRootOf -Path $Root
+        if ($volume -and $Root.Length -gt $volume.Length) { return $Root.Substring($volume.Length).TrimStart('\') }
+        return (Split-Path -Leaf $Root)
+    }
+    return [pscustomobject]@{ VmRoot = $vmRoot; VhdRoot = $vhdRoot; PerVolume = $perVolume; RelVm = (& $relative $vmRoot); RelVhd = (& $relative $vhdRoot) }
 }
 
 function Get-DiskOwnerCounts {
@@ -1397,11 +1478,13 @@ function Get-VmPlacement {
     # FQDN - and the VM's name otherwise.
     $folderName = [string]$Vm.Name
     $configParent = Get-PathKey (Split-Path -Parent ([string]$Vm.ConfigurationLocation))
-    if ($configParent -eq (Get-PathKey $Roots.VmRoot)) {
+    $vmRoot = Get-RootFor -Path ([string]$Vm.ConfigurationLocation) -Default $Roots.VmRoot -Relative $Roots.RelVm -PerVolume $Roots.PerVolume
+    if ($configParent -eq (Get-PathKey $vmRoot)) {
         $folderName = Split-Path -Leaf ([string]$Vm.ConfigurationLocation)
     }
-    $wantVm = Join-Path -Path $Roots.VmRoot -ChildPath $folderName
-    $wantVhd = Join-Path -Path $Roots.VhdRoot -ChildPath $folderName
+    $wantVm = Join-Path -Path $vmRoot -ChildPath $folderName
+    # One folder per place a disk belongs - several when the disks are on several volumes.
+    $wantVhdFolders = @()
 
     $problems = @()
     $skip = @()
@@ -1423,6 +1506,9 @@ function Get-VmPlacement {
         if ($path -match '\.vhds$') { $skip += "shared VHD Set '$path' stays"; continue }
         if ([int]$OwnerCounts[$key] -gt 1) { $skip += "disk '$path' is attached to another VM too"; continue }
         $parentKey = Get-PathKey (Split-Path -Parent $path)
+        $vhdRoot = Get-RootFor -Path $path -Default $Roots.VhdRoot -Relative $Roots.RelVhd -PerVolume $Roots.PerVolume
+        $wantVhd = Join-Path -Path $vhdRoot -ChildPath $folderName
+        if ($wantVhdFolders -notcontains $wantVhd) { $wantVhdFolders += $wantVhd }
         if ($parentKey -eq (Get-PathKey $wantVhd)) { continue }
         $target = Join-Path -Path $wantVhd -ChildPath (Split-Path -Leaf $path)
         $bytes = 0
@@ -1432,7 +1518,14 @@ function Get-VmPlacement {
     }
 
     $blocked = @()
-    if ($Vm.IsClustered) { $blocked += "clustered - move it with Failover Cluster Manager" }
+    # A VM on another node is moved through that node, which only works for files every
+    # node sees: a path on that node's own disks means nothing here.
+    $node = [string]$Vm.ComputerName
+    if (-not (Test-IsThisNode -Node $node)) {
+        $local = @(@([string]$Vm.ConfigurationLocation) + @(Get-VMHardDiskDrive -VM $Vm -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Path }) |
+                Where-Object { $_ -and -not (Get-VolumeRootOf -Path $_) })
+        if ($local.Count -gt 0) { $blocked += "files on $node's own disks ('$($local[0])') - run this script on $node" }
+    }
     $checkpoints = @(Get-VMSnapshot -VM $Vm -ErrorAction SilentlyContinue)
     if ($checkpoints.Count -gt 0) { $blocked += "$($checkpoints.Count) checkpoint(s) - delete or merge them first" }
     foreach ($m in $diskMoves) {
@@ -1450,8 +1543,10 @@ function Get-VmPlacement {
         State       = [string]$Vm.State
         Vm          = $Vm
         Status      = $status
+        Node        = $node
+        Clustered   = [bool]$Vm.IsClustered
         WantVm      = $wantVm
-        WantVhd     = $wantVhd
+        WantVhdFolders = $wantVhdFolders
         ConfigMove  = $configMove
         DiskMoves   = $diskMoves
         MoveBytes   = [int64](($diskMoves | Measure-Object -Property Bytes -Sum).Sum)
@@ -1464,9 +1559,30 @@ function Get-VmPlacement {
 
 function Get-AllPlacements {
     param([object]$Roots)
-    $vms = @(Get-VM -ErrorAction Stop | Sort-Object -Property Name)
+    $vms = @()
+    foreach ($node in $script:cluster.Nodes) {
+        try {
+            if (Test-IsThisNode -Node $node) { $vms += @(Get-VM -ErrorAction Stop) }
+            else { $vms += @(Get-VM -ComputerName $node -ErrorAction Stop) }
+        }
+        catch {
+            if (Test-IsThisNode -Node $node) { throw }
+            Write-Log "Node '$node' did not answer - its VMs are not looked at: $($_.Exception.Message)" -Tag "Warn"
+        }
+    }
+    $vms = @($vms | Sort-Object -Property Name)
     $owners = Get-DiskOwnerCounts -Vms $vms
     return @($vms | ForEach-Object { Get-VmPlacement -Vm $_ -Roots $Roots -OwnerCounts $owners })
+}
+
+function Get-PlacementWhere {
+    # " (clustered, on hv-02)" - only what a reader on this host does not already know.
+    param([object]$Placement)
+    $parts = @()
+    if ($Placement.Clustered) { $parts += "clustered" }
+    if (-not (Test-IsThisNode -Node $Placement.Node)) { $parts += "on $($Placement.Node)" }
+    if ($parts.Count -eq 0) { return "" }
+    return "  ($($parts -join ', '))"
 }
 
 function Write-PlacementReport {
@@ -1474,15 +1590,15 @@ function Write-PlacementReport {
 
     foreach ($p in $Placements) {
         switch ($p.Status) {
-            "ok"        { Write-Log ("{0,-24} in place" -f $p.Name) -Tag "Ok" }
+            "ok"        { Write-Log ("{0,-24} in place{1}" -f $p.Name, (Get-PlacementWhere -Placement $p)) -Tag "Ok" }
             "misplaced" {
                 $size = if ($p.DiskMoves.Count -gt 0) { "$(Format-ByteSize $p.MoveBytes) to move" } else { "config only" }
-                Write-Log ("{0,-24} out of place - {1}" -f $p.Name, $size) -Tag "Warn"
+                Write-Log ("{0,-24} out of place - {1}{2}" -f $p.Name, $size, (Get-PlacementWhere -Placement $p)) -Tag "Warn"
                 foreach ($x in $p.Problems) { Write-Log "    $x" -Tag "Info" }
-                Write-Log "    -> config '$($p.WantVm)', disks '$($p.WantVhd)'" -Tag "Info"
+                Write-Log "    -> config '$($p.WantVm)', disks '$($p.WantVhdFolders -join "', '")'" -Tag "Info"
             }
             "blocked"   {
-                Write-Log ("{0,-24} out of place, cannot be moved" -f $p.Name) -Tag "Error"
+                Write-Log ("{0,-24} out of place, cannot be moved{1}" -f $p.Name, (Get-PlacementWhere -Placement $p)) -Tag "Error"
                 foreach ($x in $p.Problems) { Write-Log "    $x" -Tag "Info" }
                 foreach ($x in $p.Blocked) { Write-Log "    $x" -Tag "Warn" }
             }
@@ -1494,20 +1610,29 @@ function Write-PlacementReport {
     Write-Log ("{0} VM(s): {1} in place, {2} to sort, {3} blocked" -f $Placements.Count, ($Placements.Count - $mis - $blk), $mis, $blk) -Tag "Info"
 }
 
+function Get-StorageKey {
+    # What a path's bytes are stored on: its Cluster Shared Volume, else its drive.
+    param([string]$Path)
+    $volume = Get-VolumeRootOf -Path $Path
+    if ($volume) { return (Get-PathKey $volume) }
+    return [IO.Path]::GetPathRoot($Path).ToUpperInvariant()
+}
+
 function Test-FreeSpaceForMoves {
     # A move to another volume needs the room first; one on the same volume is a rename.
     param([object[]]$Placements)
     $need = @{}
     foreach ($p in $Placements) {
         foreach ($m in $p.DiskMoves) {
-            $dst = [IO.Path]::GetPathRoot($m.Destination).ToUpperInvariant()
-            if ($dst -eq [IO.Path]::GetPathRoot($m.Source).ToUpperInvariant()) { continue }
+            $dst = Get-StorageKey -Path $m.Destination
+            if ($dst -eq (Get-StorageKey -Path $m.Source)) { continue }
             $need[$dst] = [int64]$need[$dst] + $m.Bytes
         }
     }
     $ok = $true
     foreach ($root in $need.Keys) {
-        $free = (Get-PSDrive -Name $root.Substring(0, 1) -ErrorAction SilentlyContinue).Free
+        $free = if ($script:cluster.VolumeFree.ContainsKey($root)) { $script:cluster.VolumeFree[$root] }
+                else { (Get-PSDrive -Name $root.Substring(0, 1) -ErrorAction SilentlyContinue).Free }
         if ($null -ne $free -and $free -lt $need[$root]) {
             Write-Log ("{0} needs {1}, has {2} free" -f $root, (Format-ByteSize $need[$root]), (Format-ByteSize $free)) -Tag "Error"
             $ok = $false
@@ -1549,7 +1674,7 @@ function Stop-VmGracefully {
     try {
         $deadline = (Get-Date).AddSeconds($script:shutdownTimeoutSeconds)
         while ((Get-Date) -lt $deadline) {
-            if ([string](Get-VM -Id $Vm.Id).State -eq "Off") { return $true }
+            if ([string](Get-VmNow -Id $Vm.Id -Node $Vm.ComputerName).State -eq "Off") { return $true }
             if ($job.State -eq "Failed") {
                 $null = Receive-Job -Job $job -ErrorAction SilentlyContinue -ErrorVariable jobErrors 2>$null
                 $text = if ($jobErrors) { $jobErrors[0].Exception.Message } else { [string]$job.ChildJobs[0].JobStateInfo.Reason }
@@ -1560,7 +1685,7 @@ function Stop-VmGracefully {
         }
         # One last look: the deadline sits past Hyper-V's five minutes, so a guest it
         # had to shut down itself is Off by now and is treated like any other.
-        if ([string](Get-VM -Id $Vm.Id).State -eq "Off") { return $true }
+        if ([string](Get-VmNow -Id $Vm.Id -Node $Vm.ComputerName).State -eq "Off") { return $true }
         Write-Log "'$($Vm.Name)' is not off after $($script:shutdownTimeoutSeconds)s - skipped, not forced" -Tag "Error"
         return $false
     }
@@ -1582,7 +1707,7 @@ function Move-VmIntoPlace {
     # Only a Running VM is shut down and started again; one that was Off stays Off, and
     # a Saved or Paused one is moved as it is (its state files move with the config).
     $restart = $false
-    if ($ShutDownFirst -and [string](Get-VM -Id $p.Id).State -eq "Running") {
+    if ($ShutDownFirst -and [string](Get-VmNow -Id $p.Id -Node $p.Node).State -eq "Running") {
         if (-not (Stop-VmGracefully -Vm $p.Vm)) { return $false }
         $restart = $true
     }
@@ -1602,7 +1727,9 @@ function Move-VmIntoPlace {
             $vhds += @{ SourceFilePath = [string]$m.Source; DestinationFilePath = [string]$m.Destination }
         }
         $moveArgs.Vhds = $vhds
-        if (-not (Test-Path -LiteralPath $p.WantVhd)) { New-Item -ItemType Directory -Path $p.WantVhd -Force | Out-Null }
+        foreach ($folder in @($p.DiskMoves | ForEach-Object { Split-Path -Parent $_.Destination } | Select-Object -Unique)) {
+            if (-not (Test-Path -LiteralPath $folder)) { New-Item -ItemType Directory -Path $folder -Force | Out-Null }
+        }
     }
     foreach ($m in $p.DiskMoves) { Write-Log "  $($m.Source) -> $($m.Destination)" -Tag "Info" }
     if ($p.ConfigMove) { Write-Log "  config -> $($p.WantVm)" -Tag "Info" }
@@ -1611,15 +1738,30 @@ function Move-VmIntoPlace {
         Invoke-MoveWithProgress -MoveArgs $moveArgs -Placement $p
     }
     catch {
-        Write-Log "Move of '$($p.Name)' failed: $($_.Exception.Message)" -Tag "Error"
-        # Hyper-V leaves a failed move on the old files, so the VM can start as it was.
-        if ($restart) { Start-VmAgain -Id $p.Id -Name $p.Name }
-        return $false
+        # A clustered VM's move can end in "The Update-ClusterVirtualMachineConfiguration
+        # command could not be completed" with every file moved: Hyper-V's own last step,
+        # telling the cluster, is what failed (always, on a workgroup cluster - hv-01,
+        # 2026-11-27, VM off or running, and the cluster's record was right each time).
+        # That is not a failed move. The cluster is told again below, and whether the VM
+        # is where it belongs is checked there as for any other.
+        $refreshOnly = $p.Clustered -and ("$($_.Exception.Message)" -match "Update-ClusterVirtualMachineConfiguration")
+        if (-not $refreshOnly) {
+            Write-Log "Move of '$($p.Name)' failed: $($_.Exception.Message)" -Tag "Error"
+            # Hyper-V leaves a failed move on the old files, so the VM can start as it was.
+            if ($restart) { Start-VmAgain -Id $p.Id -Name $p.Name -Node $p.Node }
+            return $false
+        }
+        Write-Log "  Hyper-V moved the files but could not tell the cluster itself - telling it now" -Tag "Info"
     }
-    if ($restart) { Start-VmAgain -Id $p.Id -Name $p.Name }
+    # The cluster keeps its own copy of a clustered VM's configuration: told to read it again.
+    if ($p.Clustered) {
+        try { Update-ClusterVirtualMachineConfiguration -VMId ([guid]$p.Id) -ErrorAction Stop | Out-Null }
+        catch { Write-Log "The cluster did not refresh its view of '$($p.Name)': $($_.Exception.Message)" -Tag "Warn" }
+    }
+    if ($restart) { Start-VmAgain -Id $p.Id -Name $p.Name -Node $p.Node }
 
     # Check the result rather than trusting the cmdlet's silence.
-    $vm = Get-VM -Id $p.Id -ErrorAction SilentlyContinue
+    $vm = Get-VmNow -Id $p.Id -Node $p.Node
     $bad = @()
     foreach ($d in @(Get-VMHardDiskDrive -VM $vm -ErrorAction SilentlyContinue)) {
         $src = @($p.DiskMoves | Where-Object { (Get-PathKey (Split-Path -Leaf $_.Destination)) -eq (Get-PathKey (Split-Path -Leaf ([string]$d.Path))) })
@@ -1632,7 +1774,12 @@ function Move-VmIntoPlace {
     }
 
     $stop = Get-HostStopFolders
-    foreach ($k in @((Get-PathKey $p.WantVm), (Get-PathKey $p.WantVhd), (Get-PathKey $script:roots.VmRoot), (Get-PathKey $script:roots.VhdRoot))) { if ($k) { $stop[$k] = $true } }
+    $keep = @($p.WantVm, $script:roots.VmRoot, $script:roots.VhdRoot) + @($p.WantVhdFolders)
+    # Every volume's own VM and disk folder as well: emptied, they are still the layout.
+    foreach ($volume in $script:cluster.VolumeRoots) {
+        $keep += @($volume, (Join-Path -Path $volume -ChildPath $script:roots.RelVm), (Join-Path -Path $volume -ChildPath $script:roots.RelVhd))
+    }
+    foreach ($k in @($keep | ForEach-Object { Get-PathKey $_ })) { if ($k) { $stop[$k] = $true } }
     foreach ($old in $p.OldFolders) {
         if ([string]::IsNullOrWhiteSpace($old) -or -not (Test-Path -LiteralPath $old)) { continue }
         if ($stop.ContainsKey((Get-PathKey $old))) { continue }
@@ -1672,7 +1819,9 @@ function Invoke-MoveWithProgress {
         while ($job.State -eq "Running" -or $job.State -eq "NotStarted") {
             # JobState 4 is Running; VirtualSystemName is the VM's GUID. A finished job
             # from an earlier move of the same VM reads 100 and must not count.
-            $hv = Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_MigrationJob -ErrorAction SilentlyContinue |
+            $cim = @{ Namespace = "root\virtualization\v2"; ClassName = "Msvm_MigrationJob"; ErrorAction = "SilentlyContinue" }
+            if (-not (Test-IsThisNode -Node $Placement.Node)) { $cim.ComputerName = $Placement.Node }
+            $hv = Get-CimInstance @cim |
                 Where-Object { $_.JobState -eq 4 -and ([string]$_.VirtualSystemName).ToUpperInvariant() -eq $vmId } |
                 Select-Object -First 1
             if ($hv -and [int]$hv.PercentComplete -gt $percent) { $percent = [int]$hv.PercentComplete }
@@ -1701,9 +1850,9 @@ function Invoke-MoveWithProgress {
 }
 
 function Start-VmAgain {
-    param([string]$Id, [string]$Name)
+    param([string]$Id, [string]$Name, [string]$Node)
     try {
-        Start-VM -VM (Get-VM -Id $Id) -ErrorAction Stop
+        Start-VM -VM (Get-VmNow -Id $Id -Node $Node) -ErrorAction Stop
         Write-Log "Started '$Name' again" -Tag "Run"
     }
     catch {
@@ -1758,7 +1907,9 @@ function Get-PlacementLabel {
 }
 
 function Get-RootStatusLines {
-    return [ordered]@{ "vm path" = $script:roots.VmRoot; "vhd path" = $script:roots.VhdRoot }
+    $lines = [ordered]@{ "vm path" = $script:roots.VmRoot; "vhd path" = $script:roots.VhdRoot }
+    if ($script:cluster.IsCluster) { $lines["cluster"] = "$($script:cluster.Name), $($script:cluster.Nodes.Count) node(s), $($script:cluster.VolumeRoots.Count) shared volume(s)" }
+    return $lines
 }
 
 function Invoke-SortWizard {
@@ -1819,9 +1970,19 @@ try {
     }
     Confirm-HyperVAvailable
 
+    $script:cluster = Get-ClusterContext
     $script:roots = Get-PlacementRoots
     Write-Log "VM path: $($script:roots.VmRoot)" -Tag "Info"
     Write-Log "VHD path: $($script:roots.VhdRoot)" -Tag "Info"
+    if ($script:cluster.IsCluster) {
+        Write-Log "Cluster '$($script:cluster.Name)': nodes $($script:cluster.Nodes -join ', ')" -Tag "Info"
+        if ($script:roots.PerVolume) {
+            Write-Log "Sorted per shared volume ($(@($script:cluster.VolumeRoots | ForEach-Object { Split-Path -Leaf $_ }) -join ', ')): <volume>\$($script:roots.RelVm)\<name> and <volume>\$($script:roots.RelVhd)\<name>" -Tag "Info"
+        }
+        elseif ($script:cluster.VolumeRoots.Count -gt 0) {
+            Write-Log "Sorted into the one VM path and VHD path given, whatever volume a VM is on now" -Tag "Info"
+        }
+    }
 
     $nameFilter = @($VmName | ForEach-Object { ([string]$_ -split ",") } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 

@@ -9,7 +9,7 @@ in the project root get a lab *created*; these keep it healthy afterwards.
 | `Convert-Vhdx.ps1` | Convert Fixed (thick) VM disks to Dynamic (thin) and compact them, to reclaim host disk space |
 | `Remove-Vms.ps1` | Delete VMs and their files — force turn off, leave the failover cluster, remove from Hyper-V, delete VHD/VHDX and configuration folders |
 | `New-RecoveryPartition.ps1` | Run **inside** a Windows machine: gives a C: that fills the disk the recovery partition it lacks. Grow the VM's disk by 2 GB on the host first; the script finds the free space behind C:, creates the partition there and moves WinRE onto it. C: is never shrunk. For VMs built from golds made before golds had one |
-| `Repair-VmPlacement.ps1` | Find VMs whose files are not where the studio puts them and move them into place, per VM |
+| `Repair-VmPlacement.ps1` | Find VMs whose files are not where the studio puts them and move them into place, per VM. On a failover cluster: every node's VMs, clustered ones included, each part kept on the Cluster Shared Volume it is on |
 
 All of them run elevated on the Hyper-V host and use the same arrow-key console menus as
 the build scripts - except `New-RecoveryPartition.ps1`, which runs elevated inside the
@@ -79,9 +79,20 @@ roots never are.
 Menu: `Check` (list every VM and what is out of place) or `Sort` (pick the misplaced VMs,
 confirm, move). A VM renamed to its FQDN keeps the short folder name it was built with.
 
-Left alone, and reported why: clustered VMs, VMs with checkpoints, shared disks (VHD Sets
-and any disk attached to more than one VM), pass-through disks, and differencing parents —
-only the VM's own child disk moves.
+**On a failover cluster** it looks at every node that is up and sorts clustered VMs like any
+other. Each part stays on the Cluster Shared Volume it is on: a configuration on `csv-02`
+goes to `csv-02\<vm folder>\<name>\`, a disk on `csv-01` to `csv-01\<vhd folder>\<name>\` —
+the folder names the host's defaults have under their own volume. Nothing crosses from one
+volume to another unless `-VmPath` / `-VhdPath` name the one place everything belongs. A VM
+on another node is moved through that node, which needs its files on shared volumes; one
+with files on that node's own disks is reported, and sorted by running the script there.
+Hyper-V may end a clustered VM's move saying it could not update the cluster's
+configuration although every file moved; the script tells the cluster itself and checks
+the result.
+
+Left alone, and reported why: VMs with checkpoints, shared disks (VHD Sets and any disk
+attached to more than one VM), pass-through disks, and differencing parents — only the
+VM's own child disk moves.
 
 ```powershell
 .\toolbox\Repair-VmPlacement.ps1 -ListOnly                    # report only, moves nothing
