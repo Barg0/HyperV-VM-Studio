@@ -8,10 +8,12 @@ in the project root get a lab *created*; these keep it healthy afterwards.
 | `Move-Vms.ps1` | Export Hyper-V VMs to a USB / SATA disk or NAS, reinstall the host, import them back. Handles vTPM certificates and virtual switches |
 | `Convert-Vhdx.ps1` | Convert Fixed (thick) VM disks to Dynamic (thin) and compact them, to reclaim host disk space |
 | `Remove-Vms.ps1` | Delete VMs and their files — force turn off, leave the failover cluster, remove from Hyper-V, delete VHD/VHDX and configuration folders |
+| `New-RecoveryPartition.ps1` | Run **inside** a Windows machine: gives a C: that fills the disk the recovery partition it lacks. Grow the VM's disk by 2 GB on the host first; the script finds the free space behind C:, creates the partition there and moves WinRE onto it. C: is never shrunk. For VMs built from golds made before golds had one |
 | `Repair-VmPlacement.ps1` | Find VMs whose files are not where the studio puts them and move them into place, per VM |
 
-All of them run elevated on the Hyper-V host, all use the same arrow-key console menus as
-the build scripts, and all are entirely optional.
+All of them run elevated on the Hyper-V host and use the same arrow-key console menus as
+the build scripts - except `New-RecoveryPartition.ps1`, which runs elevated inside the
+Windows machine it changes and asks one question. All are entirely optional.
 
 ```powershell
 # From the project root

@@ -140,9 +140,12 @@ param (
     [ValidateNotNullOrEmpty()]
     [string]$TimeZone = "W. Europe Standard Time",
 
-    [Parameter(HelpMessage = "VHDX size in gigabytes.")]
+    [Parameter(HelpMessage = "Size in gigabytes. Of C: itself by default (see -VhdSizeIsVolume); a Linux gold's disk.")]
     [ValidateRange(20, 2048)]
     [int]$VhdSizeGB = 64,
+
+    [Parameter(HelpMessage = "What -VhdSizeGB applies to on a Windows gold. On (default): C: only - the disk is larger by the EFI, Microsoft reserved and recovery partitions, so 64 means a C: that Explorer shows as 64 GB on a 66.3 GB disk. Off: the whole disk, and C: gets what the other partitions leave.")]
+    [bool]$VhdSizeIsVolume = $true,
 
     [Parameter(HelpMessage = "VHDX type: Fixed (default) or Dynamic.")]
     [ValidateSet("Fixed", "Dynamic")]
@@ -2936,6 +2939,67 @@ function Show-MultiSelectMenu {
     }
 }
 
+function Get-WindowsDiskLayout {
+    <#
+        What a Windows gold's disk is made of, to the byte: EFI system partition, Microsoft
+        reserved, Windows, recovery.
+
+        The size someone asks for can mean two things. The disk: Windows then gets what the
+        other three leave. Or C: itself - the number Explorer shows - and the disk is made
+        larger by the other three. Windows then gets a megabyte on top of the round number:
+        an NTFS volume is a few sectors smaller than its partition, and Explorer rounds
+        down, so exactly 64 GB of partition reads as 63.9 GB.
+    #>
+    param(
+        [int]$SizeGB,
+        [bool]$SizeIsVolume
+    )
+
+    $efi = [int64]200MB
+    $msr = [int64]128MB
+    $recovery = [int64]$script:RecoveryPartitionBytes
+    # The partition table: a megabyte in front (alignment), the backup header at the end.
+    $table = [int64]2MB
+    if ($SizeIsVolume) {
+        $windows = [int64]$SizeGB * 1GB + 1MB
+        $disk = $efi + $msr + $windows + $recovery + $table
+    }
+    else {
+        $disk = [int64]$SizeGB * 1GB
+        $windows = $disk - $efi - $msr - $recovery - $table
+    }
+    return [PSCustomObject]@{ Efi = $efi; Msr = $msr; Windows = $windows; Recovery = $recovery; Disk = $disk }
+}
+
+function Write-WindowsDiskLayout {
+    # The layout as a bar and four figures. The two small partitions get two cells each -
+    # to scale they would be a third of one.
+    param([object]$Layout)
+
+    $gb = { param([int64]$bytes) "{0:N2} GB" -f ($bytes / 1GB) }
+    $mb = { param([int64]$bytes) "{0:N0} MB" -f ($bytes / 1MB) }
+    $width = 56
+    $recoveryCells = [math]::Max(3, [int][math]::Round($width * $Layout.Recovery / $Layout.Disk))
+    $windowsCells = $width - 4 - $recoveryCells
+
+    Write-Studio -Text "  Disk layout" -Key "fg"
+    Write-Host "      " -NoNewline
+    Write-Studio -Text ([string][char]0x2588 * 2) -Key "muted" -NoNewline
+    Write-Studio -Text ([string][char]0x2592 * 2) -Key "muted" -NoNewline
+    Write-Studio -Text ([string][char]0x2588 * $windowsCells) -Key "accent" -NoNewline
+    Write-Studio -Text ([string][char]0x2593 * $recoveryCells) -Key "muted"
+    foreach ($row in @(
+            @("EFI system", (& $mb $Layout.Efi), "muted", ""),
+            @("Microsoft reserved", (& $mb $Layout.Msr), "muted", ""),
+            @("C:  Windows", (& $gb $Layout.Windows), "fg", "what Explorer shows as C:"),
+            @("Recovery", (& $gb $Layout.Recovery), "muted", "WinRE"),
+            @("Disk", (& $gb $Layout.Disk), "accent", "the VHDX, and every VM's system disk"))) {
+        Write-Host "      " -NoNewline
+        Write-Studio -Text ("{0,-20}{1,10}" -f $row[0], $row[1]) -Key $row[2] -NoNewline
+        Write-Studio -Text $(if ($row[3]) { "   $($row[3])" } else { "" }) -Key "muted"
+    }
+}
+
 function Show-VhdxConfigForm {
     # Single-screen VHDX config: size is a typed field, type is a toggle -
     # both live on one form instead of two sequential menu screens.
@@ -2948,7 +3012,11 @@ function Show-VhdxConfigForm {
         [int]$MaxSizeGB = 2048,
         [string]$DefaultType = "Fixed",
         # Backspace returns $script:MenuBackId - see Show-Menu.
-        [switch]$AllowBack
+        [switch]$AllowBack,
+        # A Windows gold: offer "the size is C: itself" and draw what the disk is made of.
+        # A Linux gold has one root partition that the guest grows, and nothing to offer.
+        [switch]$ShowWindowsLayout,
+        [bool]$DefaultSizeIsVolume = $true
     )
 
     # No descriptions beside the two names. Fixed and Dynamic are the words Hyper-V
@@ -2967,17 +3035,24 @@ function Show-VhdxConfigForm {
         $typeChoice = Read-Host "VHDX type: Fixed or Dynamic [$DefaultType]"
         if ([string]::IsNullOrWhiteSpace($typeChoice)) { $typeChoice = $DefaultType }
         if ($typeChoice -notin @("Fixed", "Dynamic")) { $typeChoice = $DefaultType }
-        return [PSCustomObject]@{ SizeGB = $sizeGB; Type = $typeChoice }
+        $lineSizeIsVolume = $false
+        if ($ShowWindowsLayout) {
+            $volumeChoice = Read-Host "Size is C: only (disk = C: + EFI + MSR + Recovery)? [$(if ($DefaultSizeIsVolume) { 'Y/n' } else { 'y/N' })]"
+            $lineSizeIsVolume = if ([string]::IsNullOrWhiteSpace($volumeChoice)) { $DefaultSizeIsVolume } else { $volumeChoice -match "^[Yy]" }
+        }
+        return [PSCustomObject]@{ SizeGB = $sizeGB; Type = $typeChoice; SizeIsVolume = $lineSizeIsVolume }
     }
 
     $sizeText = [string]$DefaultSizeGB
     $selectedType = if ($DefaultType -eq "Dynamic") { "Dynamic" } else { "Fixed" }
-    # Rows: 0 = size field, 1 = Fixed, 2 = Dynamic - Up/Down walks all three so
-    # the cursor can reach Dynamic directly instead of bouncing back to size.
+    $sizeIsVolume = [bool]($ShowWindowsLayout -and $DefaultSizeIsVolume)
+    # Rows: the size field, on a Windows gold what the size applies to (C: only, whole
+    # disk), then Fixed and Dynamic - Up/Down walks all of them.
+    $typeRowOffset = if ($ShowWindowsLayout) { 3 } else { 1 }
+    $rowCount = $typeRowOffset + 2
     # Always open on the size field: parking on a type radio made the size look
     # like a fixed label nobody could edit.
     $cursor = 0
-    $rowCount = 3
     $errorMessage = $null
     # Backspace on the size field deletes digits, and steps back only on a fresh press
     # into an empty field - the same guard Read-BladeText has.
@@ -3018,11 +3093,31 @@ function Show-VhdxConfigForm {
             $shownSize = if ([string]::IsNullOrWhiteSpace($sizeText)) { "$DefaultSizeGB" } else { $sizeText }
             Write-Studio -Text $shownSize -Key "muted"
         }
+        if ($ShowWindowsLayout) {
+            Write-Host ""
+            Write-Studio -Text "  Size applies to" -Key "fg"
+            foreach ($scope in @(
+                    @(1, $true,  "C: only     (disk = C: + EFI + MSR + Recovery)"),
+                    @(2, $false, "Whole disk  (C: = disk - EFI - MSR - Recovery)"))) {
+                $scopeLabel = "$(if ($sizeIsVolume -eq $scope[1]) { '(*)' } else { '( )' }) $($scope[2])"
+                if ($cursor -eq $scope[0]) {
+                    Write-Studio -Text "    > " -Key "accent" -NoNewline
+                    Write-Studio -Text $scopeLabel -Key "fg"
+                }
+                else {
+                    Write-Host "      " -NoNewline
+                    Write-Studio -Text $scopeLabel -Key "muted"
+                }
+            }
+            $shownGB = if ($sizeText -match "^\d+$" -and [int]$sizeText -gt 0) { [int]$sizeText } else { $DefaultSizeGB }
+            Write-Host ""
+            Write-WindowsDiskLayout -Layout (Get-WindowsDiskLayout -SizeGB $shownGB -SizeIsVolume $sizeIsVolume)
+        }
         Write-Host ""
         Write-Studio -Text "  Type" -Key "fg"
         for ($i = 0; $i -lt $typeOptions.Count; $i++) {
             $opt = $typeOptions[$i]
-            $rowIndex = $i + 1
+            $rowIndex = $i + $typeRowOffset
             $mark = if ($opt.Id -eq $selectedType) { "(*)" } else { "( )" }
             $label = "$mark $($opt.Label)"
             if ($cursor -eq $rowIndex) {
@@ -3042,7 +3137,7 @@ function Show-VhdxConfigForm {
 
         Write-Host ""
         # Typing digits is said on the form itself, beside the field.
-        Write-BladeLegend -Keys @("Up/Down move", "Space type", "Enter confirm") -AllowBack:$AllowBack
+        Write-BladeLegend -Keys @("Up/Down move", $(if ($ShowWindowsLayout) { "Space select" } else { "Space type" }), "Enter confirm") -AllowBack:$AllowBack
 
         # Read when the frame is COMPLETE, never half way through it. A frame taller
         # than the window scrolls as its last lines are written, so a top measured
@@ -3086,9 +3181,15 @@ function Show-VhdxConfigForm {
                 continue
             }
         }
+        elseif ($ShowWindowsLayout -and $cursor -le 2) {
+            if ($virtualKey -eq 32) {
+                $sizeIsVolume = ($cursor -eq 1)
+                continue
+            }
+        }
         else {
             if ($virtualKey -eq 32) {
-                $selectedType = $typeOptions[$cursor - 1].Id
+                $selectedType = $typeOptions[$cursor - $typeRowOffset].Id
                 continue
             }
         }
@@ -3100,7 +3201,7 @@ function Show-VhdxConfigForm {
                 $cursor = 0
                 continue
             }
-            return [PSCustomObject]@{ SizeGB = $candidate; Type = $selectedType }
+            return [PSCustomObject]@{ SizeGB = $candidate; Type = $selectedType; SizeIsVolume = $sizeIsVolume }
         }
     }
 }
@@ -3740,6 +3841,7 @@ function Start-InteractiveConfiguration {
         [string]$CurrentUiLanguage,
         [string]$CurrentTimeZone,
         [int]$CurrentVhdSizeGB,
+        [bool]$CurrentVhdSizeIsVolume = $true,
         [string]$CurrentVhdType,
         [string]$CurrentOutputDirectory,
         [bool]$CurrentEnableRdp = $true,
@@ -4132,9 +4234,11 @@ function Start-InteractiveConfiguration {
                 $answer = Show-VhdxConfigForm -Title "Configure VHDX" -Subtitle "Disk size and provisioning type" `
                     -StatusLines ([ordered]@{ iso = $isoStatus; target = $targetId; locale = $locale; timezone = $timeZone }) `
                     -DefaultSizeGB $(if ($vhdSizeGB) { $vhdSizeGB } else { $CurrentVhdSizeGB }) -MinSizeGB 20 -MaxSizeGB 2048 `
-                    -DefaultType $(if ($vhdType) { $vhdType } else { $CurrentVhdType }) -AllowBack:$canBack
+                    -DefaultType $(if ($vhdType) { $vhdType } else { $CurrentVhdType }) -AllowBack:$canBack `
+                    -ShowWindowsLayout -DefaultSizeIsVolume $(if ($null -ne $vhdSizeIsVolume) { $vhdSizeIsVolume } else { $CurrentVhdSizeIsVolume })
                 if (Test-BladeAnswer -Value $answer) {
                     $vhdSizeGB = $answer.SizeGB
+                    $vhdSizeIsVolume = [bool]$answer.SizeIsVolume
                     $vhdType = $answer.Type
                     $goto = "confirm"
                 }
@@ -4191,7 +4295,9 @@ function Start-InteractiveConfiguration {
                     }
                     Write-Host ""
                     Write-Studio -Text "  Disk" -Key "fg"
-                    Write-FastfetchInfoRow -Label "vhdx size" -Value "$vhdSizeGB GB" -LabelWidth 24 -IndentWidth 2
+                    $reviewLayout = Get-WindowsDiskLayout -SizeGB $vhdSizeGB -SizeIsVolume ([bool]$vhdSizeIsVolume)
+                    Write-FastfetchInfoRow -Label "c: (windows)" -Value ("{0:N2} GB" -f ($reviewLayout.Windows / 1GB)) -LabelWidth 24 -IndentWidth 2
+                    Write-FastfetchInfoRow -Label "vhdx size" -Value ("{0:N2} GB  (with EFI, MSR and a {1:N0} GB recovery partition)" -f ($reviewLayout.Disk / 1GB), ($reviewLayout.Recovery / 1GB)) -LabelWidth 24 -IndentWidth 2
                     Write-FastfetchInfoRow -Label "vhdx type" -Value $vhdType -LabelWidth 24 -IndentWidth 2
                     Write-Host ""
                     Write-Studio -Text ("  " + ("-" * 62)) -Key "muted"
@@ -4230,6 +4336,7 @@ function Start-InteractiveConfiguration {
         UiLanguage                   = "Auto"
         TimeZone                     = $timeZone
         VhdSizeGB                    = $vhdSizeGB
+        VhdSizeIsVolume              = [bool]$vhdSizeIsVolume
         VhdType                      = $vhdType
         WimPath                      = $wimPath
         AvailableImages              = $images
@@ -9076,8 +9183,7 @@ function New-ImageVhdx {
         Remove-Item -Path $VhdPath -Force
     }
 
-    $sizeGb = [math]::Round($SizeBytes / 1GB)
-    Write-Log "$VhdType VHDX ($sizeGb GB)" -Tag "Run"
+    Write-Log "$VhdType VHDX ($("{0:N2}" -f ($SizeBytes / 1GB)) GB)" -Tag "Run"
 
     if ($VhdType -eq "Dynamic") {
         New-VHD -Path $VhdPath -SizeBytes $SizeBytes -Dynamic | Out-Null
@@ -9088,7 +9194,12 @@ function New-ImageVhdx {
 }
 
 function Initialize-VhdxLayout {
-    param([string]$VhdPath)
+    param(
+        [string]$VhdPath,
+        # The Windows partition's exact size, when the gold was asked for by the size of
+        # C:. 0: Windows takes what the disk has left after the recovery partition.
+        [int64]$WindowsBytes = 0
+    )
 
     Write-Log "Mounting and partitioning" -Tag "Run"
 
@@ -9105,12 +9216,97 @@ function Initialize-VhdxLayout {
     New-Partition -DiskNumber $mountedDisk.Number -Size 128MB `
         -GptType "{e3c9e316-0b5c-4db8-817d-f92df00215ae}" | Out-Null
 
-    $osPartition = New-Partition -DiskNumber $mountedDisk.Number -UseMaximumSize
+    # Windows takes everything but the recovery partition's share, which goes behind it -
+    # the order Microsoft lays a disk out in, so that C: can be grown later by moving one
+    # small partition instead of none being possible.
+    $osBytes = [int64]([math]::Floor(((Get-Disk -Number $mountedDisk.Number).LargestFreeExtent - $script:RecoveryPartitionBytes) / 1MB)) * 1MB
+    if ($WindowsBytes -gt 0) { $osBytes = $WindowsBytes }
+    $osPartition = New-Partition -DiskNumber $mountedDisk.Number -Size $osBytes
     Format-Volume -Partition $osPartition -FileSystem NTFS `
         -NewFileSystemLabel "Windows" -Confirm:$false | Out-Null
     $osPartition | Set-Partition -NewDriveLetter W
 
-    Write-Log "EFI partition on S:, MSR partition, OS partition on W:" -Tag "Debug"
+    Write-Log "Creating the recovery partition ($([math]::Round($script:RecoveryPartitionBytes / 1GB)) GB)" -Tag "Debug"
+    $recoveryPartition = New-Partition -DiskNumber $mountedDisk.Number -UseMaximumSize -GptType $script:RecoveryPartitionGptType
+    Format-Volume -Partition $recoveryPartition -FileSystem NTFS `
+        -NewFileSystemLabel "Recovery" -Confirm:$false | Out-Null
+    # Required partition, no drive letter - what marks it as the recovery partition to
+    # Disk Management and keeps a letter off it in every VM. The storage cmdlets set
+    # only the second half, so diskpart does both.
+    $attributes = @("select disk $($mountedDisk.Number)", "select partition $($recoveryPartition.PartitionNumber)", "gpt attributes=0x8000000000000001") | diskpart.exe
+    if ($LASTEXITCODE -ne 0) {
+        throw "diskpart could not set the recovery partition's attributes (exit $LASTEXITCODE): $(($attributes | Out-String).Trim())"
+    }
+
+    Write-Log "EFI partition on S:, MSR partition, OS partition on W:, recovery partition behind it" -Tag "Debug"
+}
+
+# The recovery partition, behind Windows. WinRE is some 700 MB by now, and its updates (the
+# Safe OS ones) want free space beside it - a partition they do not fit in fails them
+# (KB5034441). 2 GB leaves room for years of those.
+$script:RecoveryPartitionBytes = 2GB
+$script:RecoveryPartitionGptType = "{de94bba4-06d1-4d40-a16a-bfd50179d6ac}"
+
+function Install-WindowsRecoveryEnvironment {
+    <#
+        WinRE out of the applied image onto the recovery partition, as Microsoft's own
+        deployment scripts do it. Left on C: it is gone exactly when it is needed - with a
+        BitLocker lockout or a damaged volume - and its servicing updates expect a
+        partition of their own.
+
+        The partition has no drive letter and gets none: it is reached through a folder
+        for as long as this takes. reagentc then records where the image is, in the
+        image's own ReAgent.xml (/Target), so the gold's first boot finds it there.
+    #>
+    param(
+        [string]$VhdPath,
+        [string]$OsRoot = "W:\Windows"
+    )
+
+    $source = Join-Path -Path $OsRoot -ChildPath "System32\Recovery\Winre.wim"
+    if (-not (Test-Path -LiteralPath $source)) {
+        throw "The image has no Winre.wim at '$source' - there is no recovery environment to put on the recovery partition"
+    }
+
+    $disk = Get-VHD -Path $VhdPath -ErrorAction Stop
+    $partition = Get-Partition -DiskNumber $disk.DiskNumber | Where-Object { $_.GptType -eq $script:RecoveryPartitionGptType } | Select-Object -First 1
+    if ($null -eq $partition) { throw "No recovery partition on '$VhdPath'" }
+
+    Write-Log "Moving WinRE onto the recovery partition" -Tag "Run"
+    $accessPath = Join-Path -Path $env:TEMP -ChildPath ("hv-recovery-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+    New-Item -ItemType Directory -Path $accessPath -Force | Out-Null
+    $attached = $false
+    try {
+        $partition | Add-PartitionAccessPath -AccessPath $accessPath -ErrorAction Stop
+        $attached = $true
+        $target = Join-Path -Path $accessPath -ChildPath "Recovery\WindowsRE"
+        New-Item -ItemType Directory -Path $target -Force | Out-Null
+        Copy-Item -LiteralPath $source -Destination (Join-Path -Path $target -ChildPath "Winre.wim") -Force -ErrorAction Stop
+
+        # The host's reagentc first, the image's own second - the same two copies, in
+        # the same order and for the same reason, as Set-BootFiles and bcdboot: a host
+        # with App Control refuses to run a program off a mounted image.
+        $registered = $false
+        foreach ($candidate in @(
+                [pscustomobject]@{ Name = "host"; Path = (Join-Path -Path $env:SystemRoot -ChildPath "System32\reagentc.exe") },
+                [pscustomobject]@{ Name = "image"; Path = (Join-Path -Path $OsRoot -ChildPath "System32\reagentc.exe") })) {
+            if (-not (Test-Path -LiteralPath $candidate.Path)) { continue }
+            $output = & $candidate.Path /Setreimage /Path $target /Target $OsRoot 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                Write-Log "WinRE registered on the recovery partition ($($candidate.Name) reagentc)" -Tag "Ok"
+                $registered = $true
+                break
+            }
+            Write-Log "The $($candidate.Name) reagentc failed (exit $LASTEXITCODE): $(($output | Out-String).Trim())" -Tag "Warn"
+        }
+        if (-not $registered) {
+            throw "reagentc could not register WinRE on the recovery partition - the gold would have no recovery environment"
+        }
+    }
+    finally {
+        if ($attached) { $partition | Remove-PartitionAccessPath -AccessPath $accessPath -ErrorAction SilentlyContinue }
+        Remove-Item -LiteralPath $accessPath -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Install-WindowsImageToVhdx {
@@ -10231,9 +10427,13 @@ function New-WindowsVhdxImage {
     $buildSucceeded = $false
 
     try {
-        New-ImageVhdx -VhdPath $VhdPath -SizeBytes ([int64]$VhdSizeGB * 1GB) -VhdType $VhdType
-        Initialize-VhdxLayout -VhdPath $VhdPath
+        # -VhdSizeGB is C: itself or the whole disk (-VhdSizeIsVolume); either way the
+        # layout says what the disk and its Windows partition come to.
+        $diskLayout = Get-WindowsDiskLayout -SizeGB $VhdSizeGB -SizeIsVolume ([bool]$script:VhdSizeIsVolume)
+        New-ImageVhdx -VhdPath $VhdPath -SizeBytes $diskLayout.Disk -VhdType $VhdType
+        Initialize-VhdxLayout -VhdPath $VhdPath -WindowsBytes $(if ($script:VhdSizeIsVolume) { $diskLayout.Windows } else { 0 })
         Install-WindowsImageToVhdx -WimPath $WimPath -ImageIndex $ImageIndex
+        Install-WindowsRecoveryEnvironment -VhdPath $VhdPath
 
         if (-not [string]::IsNullOrWhiteSpace($EditionUpgrade)) {
             # Asked here, while the image is already mounted and before the temporary VM
@@ -10928,7 +11128,7 @@ if ($needsInteractive) {
     Write-Log "Starting interactive configuration menu" -Tag "Info"
     $config = Start-InteractiveConfiguration -CurrentTarget $Target -CurrentLocale $Locale `
         -CurrentKeyboard $KeyboardLayout -CurrentUiLanguage $UiLanguage -CurrentTimeZone $TimeZone `
-        -CurrentVhdSizeGB $VhdSizeGB -CurrentVhdType $VhdType -CurrentOutputDirectory $OutputDirectory `
+        -CurrentVhdSizeGB $VhdSizeGB -CurrentVhdSizeIsVolume $VhdSizeIsVolume -CurrentVhdType $VhdType -CurrentOutputDirectory $OutputDirectory `
         -CurrentEnableRdp $EnableRdp -CurrentEnablePing $EnablePing `
         -CurrentSuppressServerManagerAtLogon $SuppressServerManagerAtLogon `
         -CurrentSuppressWelcomeExperience $SuppressWelcomeExperience `
@@ -10968,6 +11168,7 @@ if ($needsInteractive) {
     $UiLanguage = $config.UiLanguage
     $TimeZone = $config.TimeZone
     $VhdSizeGB = $config.VhdSizeGB
+    $VhdSizeIsVolume = [bool]$config.VhdSizeIsVolume
     $VhdType = $config.VhdType
     $wimPath = $config.WimPath
     $availableImages = @($config.AvailableImages)
@@ -11089,7 +11290,8 @@ Write-Log "UI language: $uiLanguageText (image default)" -Tag "Info"
 Write-Log "Locale: $Locale" -Tag "Info"
 Write-Log "Keyboard: $KeyboardLayout" -Tag "Info"
 Write-Log "Time zone: $TimeZone" -Tag "Info"
-Write-Log "Disk: $VhdSizeGB GB $VhdType" -Tag "Info"
+$runLayout = Get-WindowsDiskLayout -SizeGB $VhdSizeGB -SizeIsVolume $VhdSizeIsVolume
+Write-Log ("Disk: {0:N2} GB {1} - C: {2:N2} GB, recovery partition {3:N0} GB" -f ($runLayout.Disk / 1GB), $VhdType, ($runLayout.Windows / 1GB), ($runLayout.Recovery / 1GB)) -Tag "Info"
 
 $runHasClient = $false
 $runHasServer = $false
@@ -11274,6 +11476,8 @@ foreach ($buildSpec in $buildSpecs) {
         # the deployed VM's first boot, so that is what the sidecar says.
         $manifest["localeMode"] = "first-boot"
     }
+    # C: as Explorer shows it; diskSizeGB beside it is the VHDX with the other partitions.
+    $manifest["windowsVolumeGB"] = [math]::Round($runLayout.Windows / 1GB, 2)
     if ($null -ne $script:CisBake) {
         # Level 1 or 2 is what a reader wants to know; the rest is what Build-Vms.ps1 needs
         # to finish the job on each VM. The check's full report sits beside the sidecar.
@@ -11301,7 +11505,7 @@ foreach ($buildSpec in $buildSpecs) {
         ImageId = $goldImageId
         Build   = ([string]$imageBuilds[$imageIndex].Version -replace "^10\.0\.", "")
         Lang    = $imageLanguage
-        Disk    = "$VhdSizeGB GB $VhdType"
+        Disk    = ("{0:N2} GB {1}" -f ($runLayout.Disk / 1GB), $VhdType)
         Time    = $goldTime
     }
 }

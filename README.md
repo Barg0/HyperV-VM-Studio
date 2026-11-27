@@ -170,7 +170,12 @@ The UI language stays whatever the ISO shipped.
 > the Core gold is skipped: a gold carrying settings for a browser it cannot run is a gold
 > that lies about itself.
 
-**Disk** — the VHDX size (64 GB by default) and whether it is Fixed (default) or Dynamic.
+**Disk** — the size (64 GB by default) and whether the VHDX is Fixed (default) or Dynamic.
+The size applies to **C: only** by default: 64 means a C: that Explorer shows as 64 GB, and
+the disk is larger by the other partitions — EFI 200 MB, Microsoft reserved 128 MB and a
+2 GB recovery partition with WinRE behind Windows — 66.32 GB in all. Pick **Whole disk**
+(`-VhdSizeIsVolume $false`) and 64 is the VHDX, with 61.68 GB left for C:. The form draws
+the layout as you type.
 
 Then it builds. The image is applied to a fresh VHDX and generalized in a throwaway Gen2 VM —
 Secure Boot on, vTPM for client images, and deliberately no network adapter, so nothing updates
@@ -987,6 +992,7 @@ Same menu style as `Build-Vms.ps1`.
 | `toolbox\Convert-Vhdx.ps1` | Convert Fixed disks to Dynamic and actually reclaim the space — guest ReTrim, zero fallback, host compact. |
 | `toolbox\Remove-Vms.ps1` | Tear the lab down: cluster role, VM, disks, folders. **Permanent** — check the selection twice. |
 | `toolbox\Repair-VmPlacement.ps1` | Find VMs whose config or disks are not in `<VM path>\<name>\` / `<VHD path>\<name>\` the way Build-Vms puts them, and move them there, picked per VM — shut down cleanly first by default, or live. |
+| `toolbox\New-RecoveryPartition.ps1` | Run inside a Windows VM, not on the host: after you grew its disk by 2 GB on the host, makes a recovery partition in that free space behind C: and moves WinRE onto it. C: is never shrunk. Golds built now have one already; this is for VMs from older golds. |
 
 ## <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/files-dark.png"><img src=".github/assets/icons/files-light.png" width="22" alt=""></picture> Reference
 
