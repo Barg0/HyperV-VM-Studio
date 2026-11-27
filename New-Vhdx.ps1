@@ -6183,6 +6183,13 @@ function New-LinuxGoldImage {
 
         Add-FixedVhdFooter -RawPath $intermediateVhd -DiskSize $virtualSize
 
+        # The decoder writes a sparse file, so the image's holes cost no writes. Hyper-V
+        # takes no sparse disk file, though: Convert-VHD on Windows Server 2025 (build
+        # 26100.33828, seen 2026-11-27) refuses it with 0xC03A001A, "virtual hard disk
+        # files must be uncompressed and unencrypted and must not be sparse". The flag
+        # comes off once the file is complete; the holes stay unwritten zeros either way.
+        $null = & fsutil.exe sparse setflag "$intermediateVhd" 0 2>&1
+
         # Fixed writes the whole file out here rather than growing on demand, so this
         # step and the resize below are both slower and land the full size on disk.
         Write-Log "Converting to a $($VhdType.ToLowerInvariant()) VHDX" -Tag "Run"
@@ -8898,7 +8905,8 @@ function Start-LinuxInteractiveConfiguration {
                     Write-Host ""
 
                     Write-Studio -Text "  Disk" -Key "fg"
-                    Write-FastfetchInfoRow -Label "gold size" -Value "$diskGB GB" -LabelWidth 24 -IndentWidth 2
+                    $cisRaisesDisk = ($cisChoice -eq "2" -and $switchName -ne "__skip__" -and [int]$diskGB -lt 40)
+                    Write-FastfetchInfoRow -Label "gold size" -Value $(if ($cisRaisesDisk) { "40 GB  (raised from $diskGB GB - CIS Level 2 puts /var, /home and the logs on volumes of their own)" } else { "$diskGB GB" }) -LabelWidth 24 -IndentWidth 2
                     Write-FastfetchInfoRow -Label "vhdx type" -Value $vhdType -LabelWidth 24 -IndentWidth 2
                     Write-Host ""
 
@@ -8986,7 +8994,8 @@ function Start-LinuxInteractiveConfiguration {
         Locale          = $locale
         KeyboardLayout  = $keyboard
         TimeZone        = $timeZone
-        DiskSizeGB      = $diskGB
+        # CIS Level 2: 40 GB at least, as the review screen said.
+        DiskSizeGB      = $(if ($cisChoice -eq "2" -and $switchName -ne "__skip__" -and [int]$diskGB -lt 40) { 40 } else { $diskGB })
         VhdType         = $vhdType
         OutputDirectory = $outputDirectory
         CacheDirectory  = $cacheDirectory
