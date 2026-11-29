@@ -9,7 +9,7 @@ in the project root get a lab *created*; these keep it healthy afterwards.
 | `Convert-Vhdx.ps1` | Convert Fixed (thick) VM disks to Dynamic (thin) and compact them, to reclaim host disk space |
 | `Remove-Vms.ps1` | Delete VMs and their files — force turn off, leave the failover cluster, remove from Hyper-V, delete VHD/VHDX and configuration folders |
 | `New-RecoveryPartition.ps1` | Run **inside** a Windows machine: gives a C: that fills the disk the recovery partition it lacks. Grow the VM's disk by 2 GB on the host first; the script finds the free space behind C:, creates the partition there and moves WinRE onto it. C: is never shrunk. For VMs built from golds made before golds had one |
-| `Repair-VmPlacement.ps1` | Find VMs whose files are not where the studio puts them and move them into place, per VM. On a failover cluster: every node's VMs, clustered ones included, each part kept on the Cluster Shared Volume it is on |
+| `Repair-VmPlacement.ps1` | Find VMs whose files are not where the studio puts them and move them into place, per VM. On a failover cluster: every node's VMs, clustered ones included, each part kept on the Cluster Shared Volume it is on (`<volume>\vms`, `<volume>\vhd`), Defender exclusions set, and a Balance mode that evens out the volumes |
 
 All of them run elevated on the Hyper-V host and use the same arrow-key console menus as
 the build scripts - except `New-RecoveryPartition.ps1`, which runs elevated inside the
@@ -66,40 +66,67 @@ delete and exits with code 1.
 `Build-Vms.ps1` puts every VM in two folders named after it: the configuration (and
 checkpoints) in `<VM path>\<name>\`, every disk in `<VHD path>\<name>\`, with the host's
 Hyper-V defaults as the paths. This finds every VM that does not match and moves it into
-place with `Move-VMStorage`. By default a running VM is shut down first — a graceful guest
-shutdown, never a turn off. A VM whose shutdown integration service is not answering
-(no Hyper-V daemons in a Linux guest, a boot menu, a hung guest) is skipped, because
-Hyper-V would power it off rather than shut it down; one that is not off within six
-minutes is skipped too. Once its files are in place it is started again, so the disks
-move cold. `-Live` (or "Move live"
-in the menu) keeps it running instead, the same live storage migration Hyper-V Manager's
-"Move..." does. Folders left empty behind are removed; host default folders and drive
-roots never are.
+place with `Move-VMStorage`. A running VM is moved live — the same live storage migration
+Hyper-V Manager's "Move..." does. `-ShutDown` (or "Shut down first" in the menu) shuts it
+down instead, moves it cold and starts it again: a graceful guest shutdown, never a turn
+off. A VM whose shutdown integration service is not answering (no Hyper-V daemons in a
+Linux guest, a boot menu, a hung guest) is then skipped, because Hyper-V would power it
+off rather than shut it down; one that is not off within six minutes is skipped too.
+Folders left empty behind are removed; host default folders, drive roots and a volume's
+own `vms` and `vhd` never are.
 
-Menu: `Check` (list every VM and what is out of place) or `Sort` (pick the misplaced VMs,
-confirm, move). A VM renamed to its FQDN keeps the short folder name it was built with.
+Menu: `Check` (list every VM and what is out of place), `Sort` (pick the misplaced VMs,
+confirm, move) and, with two shared volumes or more, `Balance`. A VM renamed to its FQDN
+keeps the short folder name it was built with.
 
 **On a failover cluster** it looks at every node that is up and sorts clustered VMs like any
-other. Each part stays on the Cluster Shared Volume it is on: a configuration on `csv-02`
-goes to `csv-02\<vm folder>\<name>\`, a disk on `csv-01` to `csv-01\<vhd folder>\<name>\` —
-the folder names the host's defaults have under their own volume. Nothing crosses from one
-volume to another unless `-VmPath` / `-VhdPath` name the one place everything belongs. A VM
-on another node is moved through that node, which needs its files on shared volumes; one
-with files on that node's own disks is reported, and sorted by running the script there.
+other. Each part stays on the Cluster Shared Volume it is on, in two folders that are always
+called the same, in lower case:
+
+```
+C:\ClusterStorage\<volume>\vms\<name>\     configuration, checkpoints, smart paging
+C:\ClusterStorage\<volume>\vhd\<name>\     every disk the VM owns
+```
+
+A VM in `csv-02\VHDs\web-01` or `csv-02\Virtual Hard Disks\web-01` is out of place and
+moves to `csv-02\vhd\web-01`. A folder that exists as `VMs` or `VHD` is the same folder to
+Windows: it is renamed when it is empty, and reported when VMs live in it. Nothing crosses
+from one volume to another unless `-VmPath` / `-VhdPath` name the one place everything
+belongs, or Balance is asked for. A VM on another node is moved through that node, which
+needs its files on shared volumes; one with files on that node's own disks is reported,
+and sorted by running the script there.
+
 Hyper-V ends a clustered VM's move saying it could not update the cluster's configuration,
 although every file moved, when the cluster's name does not resolve in DNS; the script
 tells the cluster itself and checks the result. The cure is a DNS record for the cluster
 name.
 
+**Balance** spreads the VMs over the shared volumes so that each is as full, in percent, as
+the others. A disk counts with the size it can grow to, not the size it has today — a
+dynamic 100 GB disk holding 10 GB is 100 GB — because that is what decides whether a volume
+can run full. A whole VM moves, configuration and every disk, never half of one; step by
+step the move is taken that brings the volumes closest together, and between two that do
+the same, the one that copies less. The plan — each volume before and after, every move,
+how much is copied — is shown first, and nothing moves until it is confirmed. A move
+between volumes is a real copy and takes the time and the free space of one.
+
+**Microsoft Defender** excludes Hyper-V's default paths by itself, and no others. The VM
+and disk folders — every volume's `vms` and `vhd` on a cluster — are added to the path
+exclusions on every node where they are missing. Check reports what is missing; Sort and
+Balance add it.
+
 Left alone, and reported why: VMs with checkpoints, shared disks (VHD Sets and any disk
 attached to more than one VM), pass-through disks, and differencing parents — only the
-VM's own child disk moves.
+VM's own child disk moves. Balance also leaves VMs with differencing disks where they are.
 
 ```powershell
 .\toolbox\Repair-VmPlacement.ps1 -ListOnly                    # report only, moves nothing
-.\toolbox\Repair-VmPlacement.ps1 -VmName files-01 -Force      # sort named VMs (shut down, move, start)
-.\toolbox\Repair-VmPlacement.ps1 -VmName files-01 -Force -Live   # move while it keeps running
+.\toolbox\Repair-VmPlacement.ps1 -VmName files-01 -Force      # sort named VMs, live
+.\toolbox\Repair-VmPlacement.ps1 -VmName files-01 -Force -ShutDown   # shut down, move, start
 .\toolbox\Repair-VmPlacement.ps1 -All -Force                  # sort every misplaced VM
+.\toolbox\Repair-VmPlacement.ps1 -Balance -ListOnly           # the balance plan only
+.\toolbox\Repair-VmPlacement.ps1 -Balance -Force              # balance the shared volumes
+.\toolbox\Repair-VmPlacement.ps1 -Balance -VmName web-01,web-02 -Force   # only these may move
 .\toolbox\Repair-VmPlacement.ps1 -VmPath E:\VMs -VhdPath F:\VHDs -ListOnly   # other roots
 ```
 

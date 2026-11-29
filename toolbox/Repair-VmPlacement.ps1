@@ -15,18 +15,26 @@
     Interactive console menu (same look as Build-Vms.ps1 / Remove-Vms.ps1):
       Check   list every VM and what is out of place
       Sort    pick the misplaced VMs and move them
-    Moves use Move-VMStorage. By default a running VM is shut down first (gracefully,
-    never forced) and started again afterwards, so the disks move cold; -Live, or the
-    menu's "Move live", keeps it running instead - the same live storage migration
-    Hyper-V Manager's "Move..." runs. Folders left empty behind are removed, never a host
+      Balance spread the VMs evenly over the shared volumes (two volumes or more)
+    Moves use Move-VMStorage. A running VM is moved live - the same live storage
+    migration Hyper-V Manager's "Move..." runs; -ShutDown, or the menu's "Shut down
+    first", shuts it down (gracefully, never forced), moves it cold and starts it again. Folders left empty behind are removed, never a host
     default folder or a drive root.
 
     On a failover cluster it looks at every node's VMs, clustered ones included, and
     sorts each part where it already lives: a configuration or disk on a Cluster Shared
-    Volume stays on that volume, in <volume>\<vm folder>\<name>\ and
-    <volume>\<vhd folder>\<name>\ - the folder names the host's defaults have. Nothing
+    Volume stays on that volume, in ClusterStorage\<volume>\vms\<name>\ and
+    ClusterStorage\<volume>\vhd\<name>\ - always those two names, in lower case. Nothing
     crosses from one volume to another unless -VmPath / -VhdPath say where everything
-    belongs. A VM on another node is moved through that node; its files have to be on
+    belongs, or Balance is asked for.
+
+    Balance makes every shared volume as full, in percent, as the others. A disk counts
+    with the size it can grow to, not the size it has today; a whole VM moves, never
+    half of one. The plan is shown before anything moves.
+
+    Microsoft Defender: the VM and disk folders are added to the path exclusions on every
+    node where they are missing - Defender excludes Hyper-V's default paths by itself, and
+    no others. Check reports what is missing; Sort and Balance add it. A VM on another node is moved through that node; its files have to be on
     shared volumes for that.
 
     Left alone, and said why:
@@ -52,8 +60,12 @@ param (
     [string]$VmPath,
     # Where disks belong. Default: the Hyper-V host's VirtualHardDiskPath.
     [string]$VhdPath,
-    # Move running VMs live instead of shutting them down first.
-    [switch]$Live,
+    # Spread the VMs over the Cluster Shared Volumes so each is as full, in percent, as
+    # the others - counting every disk at the size it can grow to. Whole VMs move, to
+    # another volume. With -ListOnly: the plan only. -VmName: only these may move.
+    [switch]$Balance,
+    # Shut running VMs down before moving them, and start them again. Default: live.
+    [switch]$ShutDown,
     # Required in parameter mode; without it the plan is printed and nothing moves.
     [switch]$Force
 )
@@ -1368,7 +1380,7 @@ $script:shutdownServiceId = "9F8233AC-BE49-4C79-8EE3-E7E1985B2077"
 function Get-ClusterContext {
     # What this host is part of: the nodes that are up and the Cluster Shared Volumes'
     # roots (C:\ClusterStorage\<volume>). A host in no cluster is one node, no volumes.
-    $context = [pscustomobject]@{ IsCluster = $false; Name = ""; Nodes = @([string]$env:COMPUTERNAME); VolumeRoots = @(); VolumeFree = @{} }
+    $context = [pscustomobject]@{ IsCluster = $false; Name = ""; Nodes = @([string]$env:COMPUTERNAME); VolumeRoots = @(); VolumeFree = @{}; VolumeSize = @{} }
     if (-not (Get-Command -Name Get-Cluster -ErrorAction SilentlyContinue)) { return $context }
     try {
         $cluster = Get-Cluster -ErrorAction Stop
@@ -1378,6 +1390,7 @@ function Get-ClusterContext {
             if ([string]::IsNullOrWhiteSpace($root)) { continue }
             $context.VolumeRoots += $root
             $context.VolumeFree[(Get-PathKey $root)] = [int64]$volume.SharedVolumeInfo.Partition.FreeSpace
+            $context.VolumeSize[(Get-PathKey $root)] = [int64]$volume.SharedVolumeInfo.Partition.Size
         }
         $context.Name = [string]$cluster.Name
         $context.IsCluster = $true
@@ -1413,8 +1426,12 @@ function Get-VmNow {
 function Get-RootFor {
     # Where a part belongs: on its own Cluster Shared Volume when it is on one and the
     # layout is per volume, under the one root otherwise.
-    param([string]$Path, [string]$Default, [string]$Relative, [bool]$PerVolume)
+    param([string]$Path, [string]$Default, [string]$Relative, [bool]$PerVolume, [string]$VmId = "")
     if ($PerVolume) {
+        # Balance decided this VM belongs on another volume: all of it goes there.
+        if ($VmId -and $script:balanceTarget.ContainsKey($VmId)) {
+            return (Join-Path -Path $script:balanceTarget[$VmId] -ChildPath $Relative)
+        }
         $volume = Get-VolumeRootOf -Path $Path
         if ($volume) { return (Join-Path -Path $volume -ChildPath $Relative) }
     }
@@ -1436,17 +1453,10 @@ function Get-PlacementRoots {
     $vmRoot = $vmRoot.TrimEnd('\'); $vhdRoot = $vhdRoot.TrimEnd('\')
 
     # Per volume on a cluster, unless someone named the one place everything belongs.
-    # The folder names under each volume are the ones the defaults have under theirs
-    # (C:\ClusterStorage\csv-01\vms -> "vms"), or their last part when the defaults are
-    # on no shared volume.
+    # On a shared volume the two folders are always "vms" and "vhd", lower case:
+    # C:\ClusterStorage\<volume>\vms and C:\ClusterStorage\<volume>\vhd.
     $perVolume = ($script:cluster.VolumeRoots.Count -gt 0) -and [string]::IsNullOrWhiteSpace([string]$VmPath) -and [string]::IsNullOrWhiteSpace([string]$VhdPath)
-    $relative = {
-        param([string]$Root)
-        $volume = Get-VolumeRootOf -Path $Root
-        if ($volume -and $Root.Length -gt $volume.Length) { return $Root.Substring($volume.Length).TrimStart('\') }
-        return (Split-Path -Leaf $Root)
-    }
-    return [pscustomobject]@{ VmRoot = $vmRoot; VhdRoot = $vhdRoot; PerVolume = $perVolume; RelVm = (& $relative $vmRoot); RelVhd = (& $relative $vhdRoot) }
+    return [pscustomobject]@{ VmRoot = $vmRoot; VhdRoot = $vhdRoot; PerVolume = $perVolume; RelVm = "vms"; RelVhd = "vhd" }
 }
 
 function Get-DiskOwnerCounts {
@@ -1478,10 +1488,11 @@ function Get-VmPlacement {
     # FQDN - and the VM's name otherwise.
     $folderName = [string]$Vm.Name
     $configParent = Get-PathKey (Split-Path -Parent ([string]$Vm.ConfigurationLocation))
-    $vmRoot = Get-RootFor -Path ([string]$Vm.ConfigurationLocation) -Default $Roots.VmRoot -Relative $Roots.RelVm -PerVolume $Roots.PerVolume
-    if ($configParent -eq (Get-PathKey $vmRoot)) {
+    $homeRoot = Get-RootFor -Path ([string]$Vm.ConfigurationLocation) -Default $Roots.VmRoot -Relative $Roots.RelVm -PerVolume $Roots.PerVolume
+    if ($configParent -eq (Get-PathKey $homeRoot)) {
         $folderName = Split-Path -Leaf ([string]$Vm.ConfigurationLocation)
     }
+    $vmRoot = Get-RootFor -Path ([string]$Vm.ConfigurationLocation) -Default $Roots.VmRoot -Relative $Roots.RelVm -PerVolume $Roots.PerVolume -VmId ([string]$Vm.Id)
     $wantVm = Join-Path -Path $vmRoot -ChildPath $folderName
     # One folder per place a disk belongs - several when the disks are on several volumes.
     $wantVhdFolders = @()
@@ -1496,8 +1507,10 @@ function Get-VmPlacement {
     if ($configMove) { $problems += "config in '$([string]$Vm.ConfigurationLocation)'" }
 
     $diskMoves = @()
+    $diskPaths = @()
     foreach ($d in @(Get-VMHardDiskDrive -VM $Vm -ErrorAction SilentlyContinue)) {
         $path = [string]$d.Path
+        if (-not [string]::IsNullOrWhiteSpace($path) -and $null -eq $d.DiskNumber) { $diskPaths += $path }
         if ([string]::IsNullOrWhiteSpace($path) -or $null -ne $d.DiskNumber) {
             $skip += "pass-through disk on $($d.ControllerType) $($d.ControllerNumber):$($d.ControllerLocation)"
             continue
@@ -1506,7 +1519,7 @@ function Get-VmPlacement {
         if ($path -match '\.vhds$') { $skip += "shared VHD Set '$path' stays"; continue }
         if ([int]$OwnerCounts[$key] -gt 1) { $skip += "disk '$path' is attached to another VM too"; continue }
         $parentKey = Get-PathKey (Split-Path -Parent $path)
-        $vhdRoot = Get-RootFor -Path $path -Default $Roots.VhdRoot -Relative $Roots.RelVhd -PerVolume $Roots.PerVolume
+        $vhdRoot = Get-RootFor -Path $path -Default $Roots.VhdRoot -Relative $Roots.RelVhd -PerVolume $Roots.PerVolume -VmId ([string]$Vm.Id)
         $wantVhd = Join-Path -Path $vhdRoot -ChildPath $folderName
         if ($wantVhdFolders -notcontains $wantVhd) { $wantVhdFolders += $wantVhd }
         if ($parentKey -eq (Get-PathKey $wantVhd)) { continue }
@@ -1547,6 +1560,8 @@ function Get-VmPlacement {
         Clustered   = [bool]$Vm.IsClustered
         WantVm      = $wantVm
         WantVhdFolders = $wantVhdFolders
+        ConfigPath  = [string]$Vm.ConfigurationLocation
+        DiskPaths   = $diskPaths
         ConfigMove  = $configMove
         DiskMoves   = $diskMoves
         MoveBytes   = [int64](($diskMoves | Measure-Object -Property Bytes -Sum).Sum)
@@ -1659,7 +1674,7 @@ function Stop-VmGracefully {
         $why = if ($null -eq $service) { "no shutdown integration service" }
                elseif (-not $service.Enabled) { "its shutdown integration service is disabled" }
                else { "its shutdown integration service is not answering ($($service.PrimaryStatusDescription))" }
-        Write-Log "'$($Vm.Name)' skipped - $why, and a shutdown request would power it off. Shut it down yourself, or use -Live" -Tag "Error"
+        Write-Log "'$($Vm.Name)' skipped - $why, and a shutdown request would power it off. Shut it down yourself, or move it live (leave out -ShutDown)" -Tag "Error"
         return $false
     }
 
@@ -1697,7 +1712,7 @@ function Stop-VmGracefully {
 function Move-VmIntoPlace {
     param(
         [object]$Placement,
-        [bool]$ShutDownFirst = $true
+        [bool]$ShutDownFirst = $false
     )
 
     $p = $Placement
@@ -1864,7 +1879,7 @@ function Start-VmAgain {
 function Start-PlacementMoves {
     param(
         [object[]]$Placements,
-        [bool]$ShutDownFirst = $true
+        [bool]$ShutDownFirst = $false
     )
     if (-not (Test-FreeSpaceForMoves -Placements $Placements)) { return $false }
     $mode = if ($ShutDownFirst) { "running VMs are shut down first and started again" } else { "running VMs are moved live" }
@@ -1913,6 +1928,255 @@ function Get-RootStatusLines {
     return $lines
 }
 
+# ---------------------------[ Defender, folder names, balance ]---------------------------
+function Get-LayoutFolders {
+    # The folders every VM file lives under: each shared volume's vms and vhd, or the
+    # one VM path and VHD path where the layout is not per volume.
+    if ($script:roots.PerVolume) {
+        return @($script:cluster.VolumeRoots | ForEach-Object { (Join-Path -Path $_ -ChildPath "vms"); (Join-Path -Path $_ -ChildPath "vhd") })
+    }
+    return @(@($script:roots.VmRoot, $script:roots.VhdRoot) | Select-Object -Unique)
+}
+
+function Get-DefenderExclusionGaps {
+    <#
+        Which layout folders are not in Microsoft Defender's path exclusions, per node.
+        Defender excludes Hyper-V's DEFAULT paths by itself when the role is installed,
+        and only those: VMs on a data volume or a shared volume are outside them.
+        Exclusions are a node's own setting, so every node is asked.
+    #>
+    $gaps = @()
+    if (-not (Get-Command -Name "Get-MpPreference" -ErrorAction SilentlyContinue)) { return $gaps }
+    $wanted = @(Get-LayoutFolders)
+    foreach ($node in $script:cluster.Nodes) {
+        try {
+            $preference = if (Test-IsThisNode -Node $node) { Get-MpPreference -ErrorAction Stop } else { Get-MpPreference -CimSession $node -ErrorAction Stop }
+        }
+        catch {
+            Write-Log "Defender on '$node' could not be asked: $($_.Exception.Message)" -Tag "Warn"
+            continue
+        }
+        $have = @($preference.ExclusionPath | Where-Object { $_ } | ForEach-Object { Get-PathKey ([string]$_) })
+        foreach ($folder in $wanted) {
+            if ($have -notcontains (Get-PathKey $folder)) { $gaps += [pscustomobject]@{ Node = $node; Path = $folder } }
+        }
+    }
+    return $gaps
+}
+
+function Add-DefenderExclusions {
+    # Adds what Get-DefenderExclusionGaps found, and nothing that is already there.
+    foreach ($group in @(Get-DefenderExclusionGaps | Group-Object -Property Node)) {
+        $paths = @($group.Group | ForEach-Object { $_.Path })
+        try {
+            if (Test-IsThisNode -Node $group.Name) { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop }
+            else { Add-MpPreference -CimSession $group.Name -ExclusionPath $paths -ErrorAction Stop }
+            Write-Log "Defender exclusions added on $($group.Name): $($paths -join ', ')" -Tag "Ok"
+        }
+        catch {
+            Write-Log "Defender exclusions not added on $($group.Name): $($_.Exception.Message)" -Tag "Warn"
+        }
+    }
+}
+
+function Get-VolumeFolderCase {
+    # vms / vhd folders on a shared volume that exist under another spelling (VMs, VHD).
+    # Windows treats them as the same folder; the layout wants them lower case.
+    $found = @()
+    if (-not $script:roots.PerVolume) { return $found }
+    foreach ($volume in $script:cluster.VolumeRoots) {
+        foreach ($name in @("vms", "vhd")) {
+            $folder = Get-ChildItem -LiteralPath $volume -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq $name -and $_.Name -cne $name } | Select-Object -First 1
+            if ($folder) { $found += [pscustomobject]@{ Volume = $volume; Name = $name; Folder = $folder } }
+        }
+    }
+    return $found
+}
+
+function Repair-VolumeFolderCase {
+    # Renamed only while empty: a folder VMs live in is open in Hyper-V, and a rename
+    # under a VM is not something to try. Otherwise it is said, with what to do.
+    foreach ($item in @(Get-VolumeFolderCase)) {
+        $path = $item.Folder.FullName
+        if (@(Get-ChildItem -LiteralPath $path -Force -ErrorAction SilentlyContinue).Count -gt 0) {
+            Write-Log "'$path' should be '$($item.Name)' in lower case - it is in use, so it keeps its spelling. Rename it when its VMs are off" -Tag "Warn"
+            continue
+        }
+        try {
+            # Two steps: Windows will not rename a folder to a name that differs only in case.
+            $temporary = Rename-Item -LiteralPath $path -NewName "$($item.Name).renaming" -PassThru -ErrorAction Stop
+            Rename-Item -LiteralPath $temporary.FullName -NewName $item.Name -ErrorAction Stop
+            Write-Log "Renamed '$path' to lower case" -Tag "Run"
+        }
+        catch {
+            Write-Log "'$path' could not be renamed to lower case: $($_.Exception.Message)" -Tag "Warn"
+        }
+    }
+}
+
+function Write-HostChecks {
+    # What Check says about the host itself, beside the VMs: Defender and folder names.
+    $gaps = @(Get-DefenderExclusionGaps)
+    if ($gaps.Count -eq 0) {
+        if (Get-Command -Name "Get-MpPreference" -ErrorAction SilentlyContinue) { Write-Log "Defender excludes the VM and disk folders on every node" -Tag "Ok" }
+    }
+    else {
+        foreach ($group in @($gaps | Group-Object -Property Node)) {
+            Write-Log "Defender on $($group.Name) does not exclude: $(@($group.Group | ForEach-Object { $_.Path }) -join ', ')" -Tag "Warn"
+        }
+        Write-Log "    Sort and Balance add them" -Tag "Info"
+    }
+    foreach ($item in @(Get-VolumeFolderCase)) {
+        Write-Log "'$($item.Folder.FullName)' should be '$($item.Name)' in lower case" -Tag "Warn"
+    }
+}
+
+function Get-BalancePlan {
+    <#
+        Which VMs to move to which shared volume so that every volume is as full, in
+        percent, as the others.
+
+        A volume's fill is what is on it today plus what its virtual disks can still grow
+        by: a dynamic disk of 100 GB that holds 10 GB counts as 100. That is the number
+        that says whether a volume can run full, and the one worth evening out.
+
+        A whole VM moves - configuration and every disk - to one volume. Step by step
+        the move is taken that brings the volumes closest together; between two that
+        do the same, the one that copies less. It stops when no move brings them
+        closer. Each VM moves once at most, and never to a
+        volume it would overfill or that lacks the room to copy it.
+
+        Not moved, and counted where they are: VMs with checkpoints, shared or
+        pass-through disks, differencing disks (the parent stays, and a chain across two
+        volumes is worse than an uneven volume), and VMs on another node's own disks.
+    #>
+    param(
+        [object[]]$Placements,
+        # Only these VMs may move; empty = all.
+        [string[]]$Only = @()
+    )
+
+    $volumes = @{}
+    foreach ($root in $script:cluster.VolumeRoots) {
+        $key = Get-PathKey $root
+        $size = [int64]$script:cluster.VolumeSize[$key]
+        if ($size -le 0) { continue }
+        $volumes[$key] = [pscustomobject]@{ Root = $root; Name = (Split-Path -Leaf $root); Size = $size; Free = [int64]$script:cluster.VolumeFree[$key]; Fill = ($size - [int64]$script:cluster.VolumeFree[$key]); Before = 0.0 }
+    }
+
+    $candidates = @()
+    $left = @()
+    foreach ($p in $Placements) {
+        $disks = @()
+        $differencing = $false
+        $unreadable = $false
+        foreach ($path in @($p.DiskPaths)) {
+            $volume = Get-VolumeRootOf -Path $path
+            try { $vhd = Get-VHD -Path $path -ErrorAction Stop }
+            catch { $unreadable = $true; continue }
+            if ([string]$vhd.VhdType -eq "Differencing") { $differencing = $true }
+            $max = [int64]$vhd.Size
+            $file = [int64]$vhd.FileSize
+            # What this disk can still grow by is spoken for on its volume.
+            if ($volume -and $volumes.ContainsKey((Get-PathKey $volume)) -and $max -gt $file) { $volumes[(Get-PathKey $volume)].Fill += ($max - $file) }
+            $disks += [pscustomobject]@{ Path = $path; Volume = $(if ($volume) { Get-PathKey $volume } else { "" }); Max = $max; File = $file }
+        }
+        $why = ""
+        if ($p.Blocked.Count -gt 0) { $why = [string]$p.Blocked[0] }
+        elseif ($p.Skipped.Count -gt 0) { $why = [string]$p.Skipped[0] }
+        elseif ($differencing) { $why = "differencing disk - its parent stays where it is" }
+        elseif ($unreadable) { $why = "a disk could not be read" }
+        elseif ($disks.Count -eq 0) { $why = "no disk of its own" }
+        elseif ($Only.Count -gt 0 -and $Only -notcontains $p.Name) { $why = "not among the VMs named" }
+        if ($why) { $left += [pscustomobject]@{ Name = $p.Name; Why = $why }; continue }
+        $configVolume = Get-VolumeRootOf -Path $p.ConfigPath
+        $candidates += [pscustomobject]@{ Placement = $p; Disks = $disks; ConfigVolume = $(if ($configVolume) { Get-PathKey $configVolume } else { "" }) }
+    }
+    foreach ($v in $volumes.Values) { $v.Before = 100.0 * $v.Fill / $v.Size }
+
+    # How uneven the volumes are: the spread of their fill around the average (the
+    # standard deviation, in percentage points). Not fullest minus emptiest - one
+    # volume nothing can leave would then decide everything, and the others would stay
+    # as uneven as they are.
+    $spread = {
+        $percents = @($volumes.Values | ForEach-Object { 100.0 * $_.Fill / $_.Size })
+        $mean = ($percents | Measure-Object -Average).Average
+        [math]::Sqrt((($percents | ForEach-Object { ($_ - $mean) * ($_ - $mean) }) | Measure-Object -Average).Average)
+    }
+    $moves = @()
+    $moved = @{}
+    while ($true) {
+        $now = & $spread
+        $best = $null
+        foreach ($c in $candidates) {
+            if ($moved.ContainsKey($c.Placement.Id)) { continue }
+            foreach ($targetKey in @($volumes.Keys)) {
+                $leaving = @($c.Disks | Where-Object { $_.Volume -ne $targetKey })
+                if ($leaving.Count -eq 0 -and $c.ConfigVolume -eq $targetKey) { continue }
+                $copy = [int64](($leaving | Measure-Object -Property File -Sum).Sum)
+                $grow = [int64](($leaving | Measure-Object -Property Max -Sum).Sum)
+                $target = $volumes[$targetKey]
+                if ($copy -gt $target.Free -or ($target.Fill + $grow) -gt $target.Size) { continue }
+                # Try it, measure, undo.
+                foreach ($d in $leaving) { if ($d.Volume -and $volumes.ContainsKey($d.Volume)) { $volumes[$d.Volume].Fill -= $d.Max } }
+                $target.Fill += $grow
+                $after = & $spread
+                $target.Fill -= $grow
+                foreach ($d in $leaving) { if ($d.Volume -and $volumes.ContainsKey($d.Volume)) { $volumes[$d.Volume].Fill += $d.Max } }
+                if ($after -ge ($now - 0.01)) { continue }
+                if ($null -eq $best -or $after -lt ($best.After - 0.01) -or ([math]::Abs($after - $best.After) -le 0.01 -and $copy -lt $best.Copy)) {
+                    $best = [pscustomobject]@{ Candidate = $c; TargetKey = $targetKey; Leaving = $leaving; Copy = $copy; Grow = $grow; After = $after }
+                }
+            }
+        }
+        if ($null -eq $best) { break }
+        foreach ($d in $best.Leaving) { if ($d.Volume -and $volumes.ContainsKey($d.Volume)) { $volumes[$d.Volume].Fill -= $d.Max; $volumes[$d.Volume].Free += $d.File } }
+        $volumes[$best.TargetKey].Fill += $best.Grow
+        $volumes[$best.TargetKey].Free -= $best.Copy
+        $moved[$best.Candidate.Placement.Id] = $true
+        $from = @($best.Leaving | ForEach-Object { if ($_.Volume -and $volumes.ContainsKey($_.Volume)) { $volumes[$_.Volume].Name } else { "local disk" } } | Select-Object -Unique)
+        if ($from.Count -eq 0) { $from = @($(if ($best.Candidate.ConfigVolume -and $volumes.ContainsKey($best.Candidate.ConfigVolume)) { $volumes[$best.Candidate.ConfigVolume].Name } else { "local disk" })) }
+        $moves += [pscustomobject]@{ Id = $best.Candidate.Placement.Id; Name = $best.Candidate.Placement.Name; From = ($from -join "+"); To = $volumes[$best.TargetKey].Name; ToRoot = $volumes[$best.TargetKey].Root; Copy = $best.Copy; Grow = $best.Grow }
+    }
+
+    return [pscustomobject]@{
+        Volumes   = @($volumes.Values | Sort-Object -Property Name | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Size = $_.Size; Before = $_.Before; After = (100.0 * $_.Fill / $_.Size) } })
+        Moves     = $moves
+        CopyBytes = [int64](($moves | Measure-Object -Property Copy -Sum).Sum)
+        Left      = $left
+    }
+}
+
+function Write-BalancePlan {
+    param([object]$Plan)
+    Write-Log "Balance - how full each shared volume is, with every disk at the size it can grow to:" -Tag "Info"
+    foreach ($v in $Plan.Volumes) {
+        $line = "    {0,-12} {1,5:N1} %" -f $v.Name, $v.Before
+        if ($Plan.Moves.Count -gt 0) { $line += "  ->  {0,5:N1} %" -f $v.After }
+        Write-Log ($line + "   of $(Format-ByteSize $v.Size)") -Tag "Info"
+    }
+    if ($Plan.Moves.Count -eq 0) {
+        Write-Log "Nothing to move: no VM that may move would bring the volumes closer together" -Tag "Ok"
+    }
+    else {
+        foreach ($m in $Plan.Moves) {
+            Write-Log ("    move {0,-22} {1} -> {2}   {3} to copy, {4} at full size" -f $m.Name, $m.From, $m.To, (Format-ByteSize $m.Copy), (Format-ByteSize $m.Grow)) -Tag "Warn"
+        }
+        Write-Log "$($Plan.Moves.Count) VM(s) to move, $(Format-ByteSize $Plan.CopyBytes) to copy between volumes" -Tag "Info"
+    }
+    foreach ($l in $Plan.Left) { Write-Log "    stays where it is: $($l.Name) - $($l.Why)" -Tag "Info" }
+}
+
+function Get-BalancePlacements {
+    # The plan as placements: each VM measured again against the volume it is sent to,
+    # which is what Sort's own machinery then moves.
+    param([object]$Plan)
+    $script:balanceTarget = @{}
+    foreach ($m in $Plan.Moves) { $script:balanceTarget[[string]$m.Id] = [string]$m.ToRoot }
+    $ids = @($Plan.Moves | ForEach-Object { [string]$_.Id })
+    return @(Get-AllPlacements -Roots $script:roots | Where-Object { $ids -contains [string]$_.Id -and $_.Status -eq "misplaced" })
+}
+
 function Invoke-SortWizard {
     $placements = @(Get-AllPlacements -Roots $script:roots)
     $movable = @($placements | Where-Object Status -eq "misplaced")
@@ -1932,20 +2196,44 @@ function Invoke-SortWizard {
 
     Write-PlacementReport -Placements $chosen
     $running = @($chosen | Where-Object { $_.State -eq "Running" }).Count
-    $shutDown = $true
-    if ($running -gt 0) {
-        $how = Show-Menu -Title "Sort VMs" -StatusLines (Get-RootStatusLines) `
-            -Question "$running of the $($chosen.Count) VM(s) are running. How should they be moved?" -Items @(
-                [pscustomobject]@{ Id = "shutdown"; Label = "Shut down first   graceful shutdown, move cold, start again (recommended)" }
-                [pscustomobject]@{ Id = "live";     Label = "Move live         keep them running (Hyper-V live storage migration)" }
-                [pscustomobject]@{ Id = "back";     Label = "Back" }
-            )
-        if ($null -eq $how -or $how -eq "back") { return }
-        $shutDown = ($how -eq "shutdown")
-    }
+    $shutDown = Read-MoveMode -Placements $chosen -Title "Sort VMs"
+    if ($null -eq $shutDown) { return }
     $answer = Show-YesNoMenu -Title "Move $($chosen.Count) VM(s) now?" -DefaultId "yes" -StatusLines (Get-RootStatusLines)
     if ($answer -ne "yes") { return }
+    Add-DefenderExclusions
+    Repair-VolumeFolderCase
     [void](Start-PlacementMoves -Placements $chosen -ShutDownFirst $shutDown)
+}
+
+function Read-MoveMode {
+    # How running VMs are moved: live unless someone picks otherwise. $true = shut down
+    # first, $false = live, $null = back.
+    param([object[]]$Placements, [string]$Title)
+    $running = @($Placements | Where-Object { $_.State -eq "Running" }).Count
+    if ($running -eq 0) { return $false }
+    $how = Show-Menu -Title $Title -StatusLines (Get-RootStatusLines) `
+        -Question "$running of the $($Placements.Count) VM(s) are running. How should they be moved?" -Items @(
+            [pscustomobject]@{ Id = "live";     Label = "Move live         keep them running (Hyper-V live storage migration)" }
+            [pscustomobject]@{ Id = "shutdown"; Label = "Shut down first   graceful shutdown, move cold, start again" }
+            [pscustomobject]@{ Id = "back";     Label = "Back" }
+        )
+    if ($null -eq $how -or $how -eq "back") { return $null }
+    return ($how -eq "shutdown")
+}
+
+function Invoke-BalanceWizard {
+    $plan = Get-BalancePlan -Placements @(Get-AllPlacements -Roots $script:roots) -Only @()
+    Write-BalancePlan -Plan $plan
+    if ($plan.Moves.Count -eq 0) { return }
+    $answer = Show-YesNoMenu -Title "Move $($plan.Moves.Count) VM(s) to balance the volumes ($(Format-ByteSize $plan.CopyBytes) to copy)?" -DefaultId "no" -StatusLines (Get-RootStatusLines)
+    if ($answer -ne "yes") { return }
+    $chosen = @(Get-BalancePlacements -Plan $plan)
+    $shutDown = Read-MoveMode -Placements $chosen -Title "Balance volumes"
+    if ($null -eq $shutDown) { $script:balanceTarget = @{}; return }
+    Add-DefenderExclusions
+    Repair-VolumeFolderCase
+    [void](Start-PlacementMoves -Placements $chosen -ShutDownFirst $shutDown)
+    $script:balanceTarget = @{}
 }
 
 function Start-InteractiveMenu {
@@ -1953,11 +2241,13 @@ function Start-InteractiveMenu {
         $main = Show-Menu -Title "Repair VM placement" -StatusLines (Get-RootStatusLines) -Question "What should be done?" -Items @(
             [pscustomobject]@{ Id = "check"; Label = "Check   list every VM and what is out of place" }
             [pscustomobject]@{ Id = "sort";  Label = "Sort    pick misplaced VMs and move them into place" }
+            $(if ($script:roots.PerVolume -and $script:cluster.VolumeRoots.Count -ge 2) { [pscustomobject]@{ Id = "balance"; Label = "Balance spread the VMs evenly over the $($script:cluster.VolumeRoots.Count) shared volumes" } })
             [pscustomobject]@{ Id = "quit";  Label = "Quit" }
         )
         if ($null -eq $main -or $main -eq "quit") { Complete-Script -ExitCode 0 }
-        if ($main -eq "check") { Write-PlacementReport -Placements @(Get-AllPlacements -Roots $script:roots) }
+        if ($main -eq "check") { Write-HostChecks; Write-PlacementReport -Placements @(Get-AllPlacements -Roots $script:roots) }
         elseif ($main -eq "sort") { Invoke-SortWizard }
+        elseif ($main -eq "balance") { Invoke-BalanceWizard }
     }
 }
 
@@ -1972,13 +2262,15 @@ try {
     Confirm-HyperVAvailable
 
     $script:cluster = Get-ClusterContext
+    # VM id -> the volume Balance sends it to; empty outside a balance run.
+    $script:balanceTarget = @{}
     $script:roots = Get-PlacementRoots
     Write-Log "VM path: $($script:roots.VmRoot)" -Tag "Info"
     Write-Log "VHD path: $($script:roots.VhdRoot)" -Tag "Info"
     if ($script:cluster.IsCluster) {
         Write-Log "Cluster '$($script:cluster.Name)': nodes $($script:cluster.Nodes -join ', ')" -Tag "Info"
         if ($script:roots.PerVolume) {
-            Write-Log "Sorted per shared volume ($(@($script:cluster.VolumeRoots | ForEach-Object { Split-Path -Leaf $_ }) -join ', ')): <volume>\$($script:roots.RelVm)\<name> and <volume>\$($script:roots.RelVhd)\<name>" -Tag "Info"
+            Write-Log "Sorted per shared volume ($(@($script:cluster.VolumeRoots | ForEach-Object { Split-Path -Leaf $_ }) -join ', ')): ClusterStorage\<volume>\vms\<name> and ClusterStorage\<volume>\vhd\<name>" -Tag "Info"
         }
         elseif ($script:cluster.VolumeRoots.Count -gt 0) {
             Write-Log "Sorted into the one VM path and VHD path given, whatever volume a VM is on now" -Tag "Info"
@@ -1987,7 +2279,27 @@ try {
 
     $nameFilter = @($VmName | ForEach-Object { ([string]$_ -split ",") } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
+    if ($Balance.IsPresent) {
+        if (-not ($script:roots.PerVolume -and $script:cluster.VolumeRoots.Count -ge 2)) {
+            Write-Log "Balance needs a failover cluster with two Cluster Shared Volumes or more, and no -VmPath / -VhdPath" -Tag "Error"
+            Complete-Script -ExitCode 1
+        }
+        $plan = Get-BalancePlan -Placements @(Get-AllPlacements -Roots $script:roots) -Only $nameFilter
+        Write-BalancePlan -Plan $plan
+        if ($ListOnly.IsPresent -or $plan.Moves.Count -eq 0) { Complete-Script -ExitCode 0 }
+        if (-not $Force.IsPresent) {
+            Write-Log "Refusing to move without -Force in non-interactive mode. Re-run with -Force, or start the script without parameters for the menu." -Tag "Error"
+            Complete-Script -ExitCode 1
+        }
+        $chosen = @(Get-BalancePlacements -Plan $plan)
+        Add-DefenderExclusions
+        Repair-VolumeFolderCase
+        $ok = Start-PlacementMoves -Placements $chosen -ShutDownFirst $ShutDown.IsPresent
+        Complete-Script -ExitCode $(if ($ok) { 0 } else { 1 })
+    }
+
     if ($ListOnly.IsPresent) {
+        Write-HostChecks
         Write-PlacementReport -Placements @(Get-AllPlacements -Roots $script:roots)
         Complete-Script -ExitCode 0
     }
@@ -2018,7 +2330,9 @@ try {
         Complete-Script -ExitCode 1
     }
 
-    $ok = Start-PlacementMoves -Placements $selected -ShutDownFirst (-not $Live.IsPresent)
+    Add-DefenderExclusions
+    Repair-VolumeFolderCase
+    $ok = Start-PlacementMoves -Placements $selected -ShutDownFirst $ShutDown.IsPresent
     Complete-Script -ExitCode $(if ($ok) { 0 } else { 1 })
 }
 catch {
