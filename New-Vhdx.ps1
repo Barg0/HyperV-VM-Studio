@@ -9202,6 +9202,31 @@ function New-ImageVhdx {
     }
 }
 
+function Add-FreeDriveLetter {
+    # A fixed letter is taken on some host sooner or later - S: was, on an S2D node, and
+    # bcdboot then wrote to whatever volume did hold it. Asked letter by letter, because
+    # a letter can be reserved without showing up as a drive.
+    param($Partition)
+
+    $used = [IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1).ToUpperInvariant() }
+    foreach ($letter in [char[]](90..68) | Where-Object { $used -notcontains [string]$_ }) {
+        try {
+            # -ErrorAction Stop spelled out: the storage cmdlets do not inherit the caller's preference
+            $Partition | Set-Partition -NewDriveLetter $letter -ErrorAction Stop
+            return "${letter}:"
+        }
+        catch {
+            Write-Log "Drive letter ${letter}: refused: $($_.Exception.Message)" -Tag "Debug"
+        }
+    }
+
+    throw "No free drive letter on this host for the mounted VHDX"
+}
+
+# Where the VHDX being built is mounted, set by Initialize-VhdxLayout: "X:" each.
+$script:ImageSystemVolume = ""
+$script:ImageOsDrive = ""
+
 function Initialize-VhdxLayout {
     param(
         [string]$VhdPath,
@@ -9219,7 +9244,7 @@ function Initialize-VhdxLayout {
         -GptType "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}"
     Format-Volume -Partition $efiPartition -FileSystem FAT32 `
         -NewFileSystemLabel "System" -Confirm:$false | Out-Null
-    $efiPartition | Set-Partition -NewDriveLetter S
+    $script:ImageSystemVolume = Add-FreeDriveLetter -Partition $efiPartition
 
     Write-Log "Creating Microsoft Reserved (MSR) partition" -Tag "Debug"
     New-Partition -DiskNumber $mountedDisk.Number -Size 128MB `
@@ -9233,7 +9258,7 @@ function Initialize-VhdxLayout {
     $osPartition = New-Partition -DiskNumber $mountedDisk.Number -Size $osBytes
     Format-Volume -Partition $osPartition -FileSystem NTFS `
         -NewFileSystemLabel "Windows" -Confirm:$false | Out-Null
-    $osPartition | Set-Partition -NewDriveLetter W
+    $script:ImageOsDrive = Add-FreeDriveLetter -Partition $osPartition
 
     Write-Log "Creating the recovery partition ($([math]::Round($script:RecoveryPartitionBytes / 1GB)) GB)" -Tag "Debug"
     $recoveryPartition = New-Partition -DiskNumber $mountedDisk.Number -UseMaximumSize -GptType $script:RecoveryPartitionGptType
@@ -9247,7 +9272,7 @@ function Initialize-VhdxLayout {
         throw "diskpart could not set the recovery partition's attributes (exit $LASTEXITCODE): $(($attributes | Out-String).Trim())"
     }
 
-    Write-Log "EFI partition on S:, MSR partition, OS partition on W:, recovery partition behind it" -Tag "Debug"
+    Write-Log "EFI partition on $($script:ImageSystemVolume), MSR partition, OS partition on $($script:ImageOsDrive), recovery partition behind it" -Tag "Debug"
 }
 
 # The recovery partition, behind Windows. WinRE is some 700 MB by now, and its updates (the
@@ -9269,7 +9294,7 @@ function Install-WindowsRecoveryEnvironment {
     #>
     param(
         [string]$VhdPath,
-        [string]$OsRoot = "W:\Windows"
+        [string]$OsRoot = "$($script:ImageOsDrive)\Windows"
     )
 
     $source = Join-Path -Path $OsRoot -ChildPath "System32\Recovery\Winre.wim"
@@ -9325,13 +9350,13 @@ function Install-WindowsImageToVhdx {
     )
 
     Write-Log "Applying image index $ImageIndex" -Tag "Run"
-    Expand-WindowsImage -ImagePath $WimPath -Index $ImageIndex -ApplyPath "W:\" | Out-Null
+    Expand-WindowsImage -ImagePath $WimPath -Index $ImageIndex -ApplyPath "$($script:ImageOsDrive)\" | Out-Null
 }
 
 function Set-TempBootUnattend {
     param([string]$Content)
 
-    $pantherPath = "W:\Windows\Panther"
+    $pantherPath = "$($script:ImageOsDrive)\Windows\Panther"
     $unattendPath = Join-Path -Path $pantherPath -ChildPath "unattend.xml"
 
     if (-not (Test-Path -Path $pantherPath)) {
@@ -9345,7 +9370,7 @@ function Set-TempBootUnattend {
 function Set-HyperVDeployUnattend {
     param([string]$Content)
 
-    $deployPath = "W:\Windows\Deploy\unattend.xml"
+    $deployPath = "$($script:ImageOsDrive)\Windows\Deploy\unattend.xml"
     Write-Log "Deploy unattend -> '$deployPath'" -Tag "Run"
     Write-Utf8NoBomFile -Path $deployPath -Content $Content
 }
@@ -9386,15 +9411,15 @@ function Set-BootFiles {
     # 0xC0E90002. The image's copy is still the better tool when the image is newer
     # than the host, so it is tried second rather than dropped.
     param(
-        [string]$OsRoot = "W:\Windows",
-        [string]$SystemVolume = "S:"
+        [string]$OsRoot = "$($script:ImageOsDrive)\Windows",
+        [string]$SystemVolume = $script:ImageSystemVolume
     )
 
     Write-Log "Writing UEFI boot files" -Tag "Run"
 
     $candidates = @(
         [pscustomobject]@{ Name = "host"; Path = (Join-Path -Path $env:SystemRoot -ChildPath "System32\bcdboot.exe") },
-        [pscustomobject]@{ Name = "image"; Path = "W:\Windows\System32\bcdboot.exe" }
+        [pscustomobject]@{ Name = "image"; Path = (Join-Path -Path $OsRoot -ChildPath "System32\bcdboot.exe") }
     )
 
     $lastResult = $null
@@ -10450,10 +10475,11 @@ function New-WindowsVhdxImage {
             # will not become it after a sysprep either, so there is nothing to gain by
             # finding out later.
             $editionInfo = $script:VirtualEditionCatalog[$EditionUpgrade]
-            $script:EditionUpgradeTarget = Get-VirtualEditionTarget -OsRoot "W:\" -EditionUpgrade $EditionUpgrade
+            $osRoot = "$($script:ImageOsDrive)\"
+            $script:EditionUpgradeTarget = Get-VirtualEditionTarget -OsRoot $osRoot -EditionUpgrade $EditionUpgrade
             $targetEdition = $script:EditionUpgradeTarget
             if ([string]::IsNullOrWhiteSpace($targetEdition)) {
-                throw "Index $ImageIndex cannot be upgraded to $($editionInfo.DisplayName) - DISM lists no matching target for it (can become: $(Get-TargetEditionSummary -OsRoot 'W:\')). $($editionInfo.SourceHint)"
+                throw "Index $ImageIndex cannot be upgraded to $($editionInfo.DisplayName) - DISM lists no matching target for it (can become: $(Get-TargetEditionSummary -OsRoot $osRoot)). $($editionInfo.SourceHint)"
             }
             Write-Log "Index $ImageIndex can become '$targetEdition' - continuing" -Tag "Ok"
         }
@@ -10464,7 +10490,7 @@ function New-WindowsVhdxImage {
 
         Set-TempBootUnattend -Content $TempBootUnattendContent
         if ($null -ne $script:CisBake) {
-            Copy-CisBundleToImage -OsRoot "W:\"
+            Copy-CisBundleToImage -OsRoot "$($script:ImageOsDrive)\"
         }
         Set-BootFiles
 
