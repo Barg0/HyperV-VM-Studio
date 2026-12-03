@@ -595,7 +595,7 @@ summary line, so twelve machines still fit on a screen.
 ├─ <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/client-apps-dark.svg"><img src=".github/assets/icons/client-apps-light.svg" width="16" alt=""></picture> Built-in apps    <i>(client)</i>   strip the provisioned Store apps
 ├─ <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/storage-dark.svg"><img src=".github/assets/icons/storage-light.svg" width="16" alt=""></picture> Storage paths                  per-VM overrides
 ├─ <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/secure-boot-dark.svg"><img src=".github/assets/icons/secure-boot-light.svg" width="16" alt=""></picture> Boot / disk                    Secure Boot, vTPM, differencing
-├─ <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/start-action-dark.svg"><img src=".github/assets/icons/start-action-light.svg" width="16" alt=""></picture> Automatic start action
+├─ <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/start-action-dark.svg"><img src=".github/assets/icons/start-action-light.svg" width="16" alt=""></picture> Automatic start and stop actions
 └─ <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/integration-dark.svg"><img src=".github/assets/icons/integration-light.svg" width="16" alt=""></picture> Integration Services
 </pre>
 
@@ -627,7 +627,7 @@ summary line, so twelve machines still fit on a screen.
   > <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/security-dark.png"><img src=".github/assets/icons/security-light.png" width="16" alt=""></picture> **Differencing disks depend on the gold.** Every child references it by
   > path — move, rename or rebuild the gold and the VM stops booting. Pick a full copy for
   > anything that should outlive the golds folder.
-- <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/start-action-dark.svg"><img src=".github/assets/icons/start-action-light.svg" width="16" alt=""></picture> **Automatic start action** — decides what the VM does when the host reboots.
+- <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/start-action-dark.svg"><img src=".github/assets/icons/start-action-light.svg" width="16" alt=""></picture> **Automatic start and stop actions** — decide what the VM does when the host reboots, and what happens to it when the host shuts down. The stop action is *Shut down the guest operating system* unless you pick another; a clustered VM gets the same as its cluster-controlled offline action.
 - <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/integration-dark.svg"><img src=".github/assets/icons/integration-light.svg" width="16" alt=""></picture> **Integration Services** — turns the six guest services on or off per VM.
 
 ### <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/blades/vhdsets-dark.png"><img src=".github/assets/blades/vhdsets-light.png" width="20" alt=""></picture> VHD Sets
@@ -657,7 +657,10 @@ Each card is one shared disk:
 
 For when the host itself is a cluster member. Name the cluster, list your CSVs, tick the VMs
 that become clustered roles — each lands on whichever volume has the most room, and
-`Build-Vms.ps1` runs `Add-ClusterVirtualMachineRole` once the VM exists.
+`Build-Vms.ps1` runs `Add-ClusterVirtualMachineRole` once the VM exists. One toggle more moves
+each finished VM the way *Move › Live Migration › Best Possible Node* does, so a run does not
+leave all of them on the node that built them — the cluster picks the node, and a VM stays
+put when no other node would end up with fewer VMs.
 
 ### <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/blades/domainjoin-dark.png"><img src=".github/assets/blades/domainjoin-light.png" width="20" alt=""></picture> Domain Join
 
@@ -882,9 +885,10 @@ one mount and a few seconds each.
 
 The OS disk comes first — a differencing disk off the gold by default, or a full copy if the
 card says so. Then the VM itself: adapters renamed to what you typed (device naming on, VLANs
-applied), data disks created empty, VHD Sets attached, the automatic start action set. The
+applied), data disks created empty, VHD Sets attached, the automatic start and stop actions set. The
 per-VM `unattend.xml` goes into the disk along with a first-boot payload, the VM joins the
-host cluster if you marked it, and it starts — unless you said not to.
+host cluster if you marked it, and it starts — unless you said not to. A clustered VM is then
+moved to the best possible node, if the Failover Cluster blade asks for that.
 
 At first boot the guest takes over: it formats and mounts its data disks, renames its adapters
 from the inside, installs any online Features on Demand, joins the domain during specialize,

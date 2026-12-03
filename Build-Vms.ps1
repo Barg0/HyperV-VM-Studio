@@ -2333,6 +2333,21 @@ function Get-ServerAutomaticStartAction {
     return "Nothing"
 }
 
+function Get-ServerAutomaticStopAction {
+    <#
+      Hyper-V's AutomaticStopAction for this VM: what the host does to it when the host
+      itself shuts down. Anything the config does not name is "ShutDown". Hyper-V's own
+      default is Save, which keeps a file the size of the VM's memory beside it for as
+      long as it runs and brings a server back mid-thought, with a stale clock.
+    #>
+    param([object]$Server)
+
+    $action = ([string]$Server.automaticStopAction).Trim()
+    if ($action -eq "Save") { return "Save" }
+    if ($action -eq "TurnOff") { return "TurnOff" }
+    return "ShutDown"
+}
+
 function Get-ServerAutomaticStartDelay {
     param([object]$Server)
 
@@ -6969,20 +6984,109 @@ function Add-VmToFailoverCluster {
     }
 
     $clusterName = [string]$ClusterSettings.name
+    $clusterArgs = Get-ClusterTargetArgs -ClusterSettings $ClusterSettings
     try {
         if ([string]::IsNullOrWhiteSpace($clusterName)) {
             Write-Log "Adding '$VmName' to local failover cluster" -Tag "Run"
-            Add-ClusterVirtualMachineRole -VirtualMachine $VmName | Out-Null
         }
         else {
             Write-Log "Adding '$VmName' to cluster '$clusterName'" -Tag "Run"
-            Add-ClusterVirtualMachineRole -VirtualMachine $VmName -Cluster $clusterName | Out-Null
         }
+        Add-ClusterVirtualMachineRole -VirtualMachine $VmName @clusterArgs | Out-Null
         Write-Log "Cluster role created for '$VmName'" -Tag "Ok"
     }
     catch {
         Write-Log "Could not add '$VmName' to cluster: $($_.Exception.Message)" -Tag "Error"
         throw
+    }
+
+    # The cluster has a stop action of its own for the role, "Cluster-controlled offline
+    # action" in Failover Cluster Manager: what Stop-ClusterGroup, Stop-Cluster and a
+    # quick migration do to the VM. Its default is Save as well, and Hyper-V's
+    # AutomaticStopAction does not reach it, so it is set to say the same thing.
+    $stopAction = Get-ServerAutomaticStopAction -Server $Server
+    $offlineAction = @{ TurnOff = 0; Save = 1; ShutDown = 2 }[$stopAction]
+    try {
+        $vmId = (Get-VM -Name $VmName -ErrorAction Stop).VMId
+        $resource = Get-ClusterResource -VMId $vmId @clusterArgs -ErrorAction Stop |
+            Where-Object { [string]$_.ResourceType -eq "Virtual Machine" } | Select-Object -First 1
+        if ($null -eq $resource) { throw "no 'Virtual Machine' resource found for it" }
+        $resource | Set-ClusterParameter -Name OfflineAction -Value $offlineAction -ErrorAction Stop
+        Write-Log "Cluster offline action '$stopAction' on '$VmName'" -Tag "Run"
+    }
+    catch {
+        Write-Log "Cluster offline action of '$VmName' left as it was: $($_.Exception.Message)" -Tag "Warn"
+    }
+}
+
+function Get-ClusterTargetArgs {
+    # -Cluster for the FailoverClusters cmdlets, or nothing at all for the local cluster.
+    param([object]$ClusterSettings)
+
+    $clusterName = ([string]$ClusterSettings.name).Trim()
+    if ([string]::IsNullOrWhiteSpace($clusterName)) { return @{} }
+    return @{ Cluster = $clusterName }
+}
+
+function Move-VmToBestClusterNode {
+    <#
+      "Move > Live Migration > Best Possible Node" from Failover Cluster Manager, for a
+      VM this run has finished with. Without it every VM stays on the node that built it.
+
+      The node is the cluster's choice - no -Node is passed - so preferred owners,
+      possible owners and anti-affinity count the way they do in the console. One thing
+      is not the console's: there the VM always leaves, which on two nodes sends every
+      VM of a run to the other one. Here it stays when no other node would be left with
+      fewer VMs than this one by taking it.
+
+      Last thing done to a VM, because everything before it talks to the VM through the
+      local Hyper-V. Never fails the build: the VM is finished either way.
+    #>
+    param(
+        [string]$VmName,
+        [object]$ClusterSettings
+    )
+
+    if (-not $ClusterSettings -or -not [bool]$ClusterSettings.enabled -or -not [bool]$ClusterSettings.moveToBestNode) {
+        return
+    }
+
+    try {
+        $clusterArgs = Get-ClusterTargetArgs -ClusterSettings $ClusterSettings
+        $vm = Get-VM -Name $VmName -ErrorAction Stop
+        $group = Get-ClusterGroup -VMId $vm.VMId @clusterArgs -ErrorAction SilentlyContinue
+        if ($null -eq $group) { return }   # a standalone VM
+
+        $here = [string]$group.OwnerNode
+        $vmsOnNode = @{}
+        Get-ClusterNode @clusterArgs -ErrorAction Stop | Where-Object { [string]$_.State -eq "Up" } |
+            ForEach-Object { $vmsOnNode[[string]$_.Name] = 0 }
+        Get-ClusterGroup @clusterArgs -ErrorAction Stop | Where-Object { [string]$_.GroupType -eq "VirtualMachine" } |
+            ForEach-Object { $owner = [string]$_.OwnerNode; if ($vmsOnNode.ContainsKey($owner)) { $vmsOnNode[$owner]++ } }
+
+        $others = @($vmsOnNode.Keys | Where-Object { $_ -ne $here })
+        if ($others.Count -eq 0) {
+            Write-Log "'$VmName' stays on '$here' - no other cluster node is up" -Tag "Info"
+            return
+        }
+        $fewest = ($others | ForEach-Object { $vmsOnNode[$_] } | Measure-Object -Minimum).Minimum
+        if ($fewest + 1 -ge [int]$vmsOnNode[$here]) {
+            Write-Log "'$VmName' stays on '$here' - no other node hosts fewer VMs" -Tag "Info"
+            return
+        }
+
+        Write-Log "Moving '$VmName' from '$here' to the best possible node" -Tag "Run"
+        $moved = if ($vm.State -eq "Running") {
+            $group | Move-ClusterVirtualMachineRole -MigrationType Live -ErrorAction Stop
+        }
+        else {
+            # Nothing to migrate in a VM that is off: the role changes owner and that is all.
+            $group | Move-ClusterGroup -ErrorAction Stop
+        }
+        Write-Log "'$VmName' now on '$($moved.OwnerNode)'" -Tag "Ok"
+    }
+    catch {
+        Write-Log "'$VmName' was not moved to another node: $($_.Exception.Message)" -Tag "Warn"
     }
 }
 
@@ -7258,6 +7362,10 @@ function New-ProvisionedVm {
         Set-VM -VMName $hyperVName -AutomaticStartAction $autoStartAction -AutomaticStartDelay $autoStartDelay
         Write-Log "Start action '$autoStartAction' +${autoStartDelay}s on '$hyperVName'" -Tag "Run"
     }
+
+    $autoStopAction = Get-ServerAutomaticStopAction -Server $Server
+    Set-VM -VMName $hyperVName -AutomaticStopAction $autoStopAction
+    Write-Log "Stop action '$autoStopAction' on '$hyperVName'" -Tag "Run"
 
     $enableSecureBoot = $true
     if ($null -ne $Server.enableSecureBoot) {
@@ -9448,6 +9556,10 @@ function Invoke-BuildServers {
             Write-Log "Slow-host mode: no VMs created - nothing to start" -Tag "Error"
         }
 
+        foreach ($server in $createdServers) {
+            Move-VmToBestClusterNode -VmName (Get-HyperVVmName -Server $server) -ClusterSettings $Defaults.cluster
+        }
+
         if ($failed -gt 0) {
             if (-not $PartOfLargerRun) { Write-Log "$failed server(s) failed in slow-host mode" -Tag "Error" }
             return $false
@@ -9465,6 +9577,7 @@ function Invoke-BuildServers {
         try {
             New-ProvisionedVm -Server $server -Defaults $Defaults -GoldImages $GoldImages `
                 -VhdSetMap $VhdSetMap -DoStart:$DoStart
+            Move-VmToBestClusterNode -VmName (Get-HyperVVmName -Server $server) -ClusterSettings $Defaults.cluster
         }
         catch {
             $failed++
@@ -9615,6 +9728,7 @@ function Get-ServerSummaryRows {
         $summaryStartDelay = Get-ServerAutomaticStartDelay -Server $Server
         & $addRow "auto start" ("{0} ({1}s delay)" -f $summaryStartAction, $summaryStartDelay)
     }
+    & $addRow "auto stop" (Get-ServerAutomaticStopAction -Server $Server)
 
     if (Test-ServerWantsNestedVirtualization -Server $Server) {
         & $addRow "nested virt" "on - MAC spoofing enabled"
@@ -10026,6 +10140,7 @@ try {
         else {
             "no per-VM selection in config - all VMs"
         }
+        if ([bool]$defaults.cluster.moveToBestNode) { $clusterScope += " | moved to the best possible node when done" }
         Write-Log "Failover cluster enabled: $cn | $clusterScope" -Tag "Info"
     }
 

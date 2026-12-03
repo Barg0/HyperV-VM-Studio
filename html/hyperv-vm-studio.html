@@ -3990,6 +3990,13 @@ const AUTO_START_ACTIONS = [
   { id: "StartIfRunning", label: "Start if it was running when the host stopped" },
   { id: "Start", label: "Always start this VM" }
 ];
+/* Hyper-V's own default is Save. The studio's is ShutDown: Save keeps a file the size of the
+   VM's memory beside it while it runs, and resumes a server with a stale clock. */
+const AUTO_STOP_ACTIONS = [
+  { id: "ShutDown", label: "Shut down the guest operating system" },
+  { id: "Save", label: "Save the virtual machine state" },
+  { id: "TurnOff", label: "Turn off the virtual machine" }
+];
 /* Images that are themselves a hypervisor cannot boot without the extensions exposed,
    so the switch is on and locked rather than merely defaulted on. */
 function nestedVirtRequired(s) {
@@ -4463,6 +4470,13 @@ function serverAutoStartDelay(s) {
   const n = Number((s && s.automaticStartDelay) || 0);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 }
+function serverAutoStopAction(s) {
+  const raw = String((s && s.automaticStopAction) || "ShutDown");
+  return AUTO_STOP_ACTIONS.some(a => a.id === raw) ? raw : "ShutDown";
+}
+function autoStopActionLabel(s) {
+  return { ShutDown: "Shut down guest", Save: "Save state", TurnOff: "Turn off" }[serverAutoStopAction(s)];
+}
 function autoStartActionLabel(s) {
   const action = serverAutoStartAction(s);
   if (action === "Nothing") return "Nothing";
@@ -4495,6 +4509,7 @@ function normalizeServerNicsAndPower(s) {
   }));
   s.automaticStartAction = serverAutoStartAction(s);
   s.automaticStartDelay = s.automaticStartAction === "Nothing" ? 0 : serverAutoStartDelay(s);
+  s.automaticStopAction = serverAutoStopAction(s);
   s.nestedVirtualization = nestedVirtRequired(s) || !!s.nestedVirtualization;
   return s;
 }
@@ -5101,6 +5116,7 @@ function createServer(name) {
     // after a host reboot, so the studio opts every new VM into "start if it was running".
     automaticStartAction: "StartIfRunning",
     automaticStartDelay: 0,
+    automaticStopAction: "ShutDown",
     nestedVirtualization: false,
     localUserName: generateLocalUsername(state.usernameTheme),
     // Every new VM starts with a strong password so nobody ships a blank one by accident.
@@ -5542,7 +5558,8 @@ function buildConfig() {
     defaults.cluster = {
       enabled: true,
       name: state.defaults.cluster.name || "",
-      addAfterCreate: state.defaults.cluster.addAfterCreate !== false
+      addAfterCreate: state.defaults.cluster.addAfterCreate !== false,
+      moveToBestNode: !!state.defaults.cluster.moveToBestNode
     };
   }
 
@@ -5604,6 +5621,7 @@ function buildConfig() {
       nicName: effectiveNicName(s, 0),
       automaticStartAction: serverAutoStartAction(s),
       automaticStartDelay: serverAutoStartAction(s) === "Nothing" ? 0 : serverAutoStartDelay(s),
+      automaticStopAction: serverAutoStopAction(s),
       /* Built-in-Administrator-only provisions no <LocalAccounts>, so exporting a name
          would advertise an account that never gets created. The studio keeps it in state
          so it comes back when the toggle goes off; the config just does not carry it. */
@@ -8625,8 +8643,8 @@ function renderServerCard(s) {
       <div class="section collapsible ${autoStartOpen ? "" : "collapsed"}">
         <div class="section-head" data-nested="${esc(s._id)}-autostart">
           <span class="section-chevron">${chevron()}</span>
-          <img src="${iconSrc("start-action.svg")}"> Automatic start action
-          <span class="section-meta">${esc(autoStartActionLabel(s))}</span>
+          <img src="${iconSrc("start-action.svg")}"> Automatic start and stop actions
+          <span class="section-meta">${esc(autoStartActionLabel(s))} · ${esc(autoStopActionLabel(s))}</span>
         </div>
         <div class="section-body">
           <div style="margin-top:12px">
@@ -8643,6 +8661,12 @@ function renderServerCard(s) {
             ${field("Automatic start delay (seconds)", `<input type="number" min="0" step="1" data-s="${esc(s._id)}" data-k="automaticStartDelay" value="${esc(serverAutoStartDelay(s))}">
               <span class="hint">0 = start immediately. Stagger the VMs on a host so they do not all boot at once.</span>`)}
           </div>` : ""}
+          <div class="grid-2" style="margin-top:12px">
+            ${field("Automatic stop action", `<select data-s="${esc(s._id)}" data-k="automaticStopAction">
+              ${AUTO_STOP_ACTIONS.map(a => `<option value="${esc(a.id)}" ${serverAutoStopAction(s) === a.id ? "selected" : ""}>${esc(a.label)}</option>`).join("")}
+            </select>
+              <span class="hint">What Hyper-V does to this VM when the host shuts down. On a clustered VM the cluster-controlled offline action is set to match.</span>`)}
+          </div>
         </div>
       </div>
 
@@ -9081,6 +9105,12 @@ function renderClusterBlade() {
                   aria-label="${clusterNameUnlocked ? "Done" : "Name a different cluster"}">${clusterNameUnlocked ? checkIcon() : pencilIcon()}</button>
         </div>
         ${nameIssue ? `<span class="hint">${esc(nameIssue)}</span>` : ""}`)}
+    </div>
+    <div class="toggle-grid" style="grid-template-columns:1fr;margin-top:12px">
+      ${toggle(`data-cl="moveToBestNode"`, "Move each finished VM to the best possible node", !!c.moveToBestNode, false,
+        c.moveToBestNode
+          ? "Once a clustered VM is provisioned, Build-Vms.ps1 moves it the way <em>Move › Live Migration › Best Possible Node</em> does — the cluster picks the node. A VM stays where it is when no other node would end up with fewer VMs."
+          : "Off — every VM stays on the node that built it.")}
     </div>` : ""}`;
 
   const placementBody = `
@@ -9937,6 +9967,7 @@ function reviewClusterRows() {
   return kvGrid(
     kvRow("Cluster", c.name || "the cluster this host belongs to") +
     kvRow("Added after create", yesNo(c.addAfterCreate !== false)) +
+    kvRow("Moved to the best possible node", yesNo(!!c.moveToBestNode)) +
     kvRow("Membership", c.addAllVms ? "Every VM in this config" : "Individually picked") +
     kvRow("Clustered VMs", members.length ? members.map(serverDisplayName).join(", ") : "none — nothing will be registered") +
     kvRow("Standalone VMs", state.servers.filter(s => !(s.cluster && s.cluster.enabled)).map(serverDisplayName).join(", ") || "none")
@@ -10470,6 +10501,7 @@ function renderOverviewCard(s) {
           <dt>RAM</dt><dd>${Number(s.memoryGB) || 0} GB</dd>
           <dt>Security</dt><dd><span class="ov-ticks">${ovTick(effectiveSecureBoot(s), "Secure Boot")}${ovTick(s.enableVtpm, "vTPM")}${ovTick(s.nestedVirtualization, "Nested")}</span></dd>
           <dt>Host start</dt><dd class="txt">${esc(autoStartActionLabel(s))}</dd>
+          <dt>Host stop</dt><dd class="txt">${esc(autoStopActionLabel(s))}</dd>
           <dt>After create</dt><dd class="txt">${s.startAfterCreate ? `<span class="ov-yes">Starts</span>` : ovOff("stays off")}</dd>
           <dt>Integration</dt><dd class="txt">${integOn.length ? esc(integOn.join(", ")) : ovOff("all disabled")}</dd>
         </dl></div>
@@ -11964,7 +11996,7 @@ document.getElementById("main").addEventListener("input", e => {
     s[k] = e.target.checked; return;
   }
   // Both re-render (warning banner / delay fields appear) — the change handler owns them.
-  if (k === "nestedVirtualization" || k === "automaticStartEnabled" || k === "automaticStartAction") return;
+  if (k === "nestedVirtualization" || k === "automaticStartEnabled" || k === "automaticStartAction" || k === "automaticStopAction") return;
   if (k === "hotpatchReady" || k === "wingetEnabled" || k === "passwordNeverExpires") return;
   if (k === "automaticStartDelay") {
     s.automaticStartDelay = Math.max(0, Math.floor(Number(e.target.value) || 0));
@@ -12096,7 +12128,7 @@ document.getElementById("main").addEventListener("change", e => {
     // short-circuits on it, so membership and export are right while it is on - and because
     // nothing was overwritten, switching it back off returns to whatever was picked by hand
     // rather than silently leaving every VM in the cluster.
-    if (cl === "enabled" || cl === "name" || cl === "addAllVms") scheduleRender();
+    if (cl === "enabled" || cl === "name" || cl === "addAllVms" || cl === "moveToBestNode") scheduleRender();
     return;
   }
   const nm = e.target.getAttribute("data-nm");
@@ -12290,6 +12322,11 @@ document.getElementById("main").addEventListener("change", e => {
       }
       if (k === "automaticStartDelay") {
         s.automaticStartDelay = Math.max(0, Math.floor(Number(e.target.value) || 0));
+        scheduleRender();
+        return;
+      }
+      if (k === "automaticStopAction") {
+        s.automaticStopAction = serverAutoStopAction({ automaticStopAction: e.target.value });
         scheduleRender();
         return;
       }
@@ -12575,6 +12612,7 @@ function buildObjectPsSnippet(kind, ref) {
     const autoStartLines = serverAutoStartAction(s) === "Nothing"
       ? "# AutomaticStartAction stays Nothing"
       : `Set-VM -Name $Name -AutomaticStartAction ${serverAutoStartAction(s)} -AutomaticStartDelay ${serverAutoStartDelay(s)}`;
+    const autoStopLine = `Set-VM -Name $Name -AutomaticStopAction ${serverAutoStopAction(s)}`;
     const nestedLines = s.nestedVirtualization
       ? [
           `Set-VMProcessor -VMName $Name -ExposeVirtualizationExtensions $true`,
@@ -12605,6 +12643,7 @@ function buildObjectPsSnippet(kind, ref) {
       `Connect-VMNetworkAdapter -VMName $Name -Name ${psq(primaryNic)} -SwitchName '${sw}'`,
       vlanLine,
       autoStartLines,
+      autoStopLine,
       nestedLines,
       s.enableSecureBoot ? "Set-VMFirmware -VMName $Name -EnableSecureBoot On -SecureBootTemplate MicrosoftWindows" : "# Secure Boot off",
       "",
