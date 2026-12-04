@@ -9,11 +9,12 @@ in the project root get a lab *created*; these keep it healthy afterwards.
 | `Convert-Vhdx.ps1` | Convert Fixed (thick) VM disks to Dynamic (thin) and compact them, to reclaim host disk space |
 | `Remove-Vms.ps1` | Delete VMs and their files — force turn off, leave the failover cluster, remove from Hyper-V, delete VHD/VHDX and configuration folders |
 | `New-RecoveryPartition.ps1` | Run **inside** a Windows machine: gives a C: that fills the disk the recovery partition it lacks. Grow the VM's disk by 2 GB on the host first; the script finds the free space behind C:, creates the partition there and moves WinRE onto it. C: is never shrunk. For VMs built from golds made before golds had one |
+| `Enable-HotpatchReady.ps1` | Run **inside** a Windows Server 2025: turns on Virtualization-based Security, the prerequisite for Hotpatch, on a VM built without the studio's *Hotpatch ready* tick. Needs Secure Boot; VBS runs from the next restart (`-Restart` does it). Hotpatch itself is then enabled in Azure Arc |
 | `Repair-VmPlacement.ps1` | Find VMs whose files are not where the studio puts them and move them into place, per VM. On a failover cluster: every node's VMs, clustered ones included, each part kept on the Cluster Shared Volume it is on (`<volume>\vms`, `<volume>\vhd`), Defender exclusions set, and a Balance mode that evens out the volumes |
 
 All of them run elevated on the Hyper-V host and use the same arrow-key console menus as
-the build scripts - except `New-RecoveryPartition.ps1`, which runs elevated inside the
-Windows machine it changes and asks one question. All are entirely optional.
+the build scripts - except `New-RecoveryPartition.ps1` and `Enable-HotpatchReady.ps1`, which
+run elevated inside the Windows machine they change. All are entirely optional.
 
 ```powershell
 # From the project root
