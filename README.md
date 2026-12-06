@@ -601,7 +601,7 @@ summary line, so twelve machines still fit on a screen.
 
 <img src=".github/assets/blades/servers-tour.webp" width="860" alt="Building a VM card end to end">
 
-- <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/shared-gallery-dark.svg"><img src=".github/assets/icons/shared-gallery-light.svg" width="16" alt=""></picture> **Template** — pick *Domain Controller* and the card fills itself in: edition, sizing, roles. Filter by release and edition; everything stays editable afterwards, and *no template* leaves the card as you built it.
+- <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/shared-gallery-dark.svg"><img src=".github/assets/icons/shared-gallery-light.svg" width="16" alt=""></picture> **Template** — pick *Domain Controller* and the card fills itself in: edition, sizing, roles, and the automatic start and stop actions (start if it was running, shut down the guest; a domain controller always starts). Filter by release and edition; everything stays editable afterwards, and *no template* leaves the card as you built it.
 
   <img src=".github/assets/blades/servers-template.webp" width="640" alt="Applying a template: the card fills itself in">
 - <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/identity-dark.svg"><img src=".github/assets/icons/identity-light.svg" width="16" alt=""></picture> **Identity** — names the machine, with NetBIOS rules enforced while you type and duplicates flagged on the spot, and picks its image.
@@ -962,7 +962,7 @@ and onboards the VM itself, so the secret never enters the guest.
 2026-08-30 14:52:47 [ run   ] Copying gold image to 'D:\vhd\dc-01\disk-dc01-c.vhdx'
 2026-08-30 14:52:47 [ run   ] Creating Gen2 VM 'dc-01' (4 GB / 2 CPU)
 2026-08-30 14:52:48 [ run   ] VLAN 10 set on 'dc-01'
-2026-08-30 14:52:48 [ run   ] Automatic start action 'StartIfRunning' (0s delay) on 'dc-01'
+2026-08-30 14:52:48 [ run   ] Automatic start action 'Start' (0s delay) on 'dc-01'
 2026-08-30 14:52:48 [ run   ] Applied Integration Services on 'dc-01' (Time Synchronization=False)
 2026-08-30 14:52:48 [ info  ] Adapter 'vnic-01' MAC = 00-15-5D-1E-62-18
 2026-08-30 14:52:48 [ run   ] Injecting unattend into 'D:\vhd\dc-01\disk-dc01-c.vhdx'

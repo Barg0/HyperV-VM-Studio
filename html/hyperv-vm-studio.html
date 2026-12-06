@@ -4988,6 +4988,11 @@ function applyVmTemplate(server, templateId) {
   server.rsatCapabilities = [...(t.rsatCapabilities || [])];
   server.clientFeatures = [...(t.clientFeatures || [])];
   server.appCompatFod = !!t.appCompatFod;
+  // Every template comes back after a host reboot the way it went down, and is shut down
+  // cleanly with the host. A domain controller always starts: everything else on the host
+  // needs it, whether or not it happened to be running when the host stopped.
+  server.automaticStartAction = isAdDomainController(server) ? "Start" : "StartIfRunning";
+  server.automaticStopAction = "ShutDown";
   if (t.nestedVirtualization != null) server.nestedVirtualization = !!t.nestedVirtualization;
   // Hardware a template asks for is only ever added, never cleared: a template that says
   // nothing about adapters or data disks leaves whatever the VM already has, the same way it
