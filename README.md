@@ -618,7 +618,7 @@ summary line, so twelve machines still fit on a screen.
 
   <img src=".github/assets/blades/servers-disks.webp" width="640" alt="Adding a data disk: size, type, filesystem, volume label">
 - <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/winget-dark.svg"><img src=".github/assets/icons/winget-light.svg" width="16" alt=""></picture> **Applications (WinGet)** *(Windows 11, Server 2025 Desktop Experience)* — one WinGet ID per row, exactly as WinGet writes it (`7zip.7zip`, `Microsoft.PowerShell`). The studio has no server to search the catalog, so `winget search <name>` on any Windows PC gives you the ID. At first boot GuestProvision installs each one as SYSTEM, machine-wide, newest version; an app that fails is logged and the VM still comes up. The VM needs a way out to the internet.
-- <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/extras-dark.svg"><img src=".github/assets/icons/extras-light.svg" width="16" alt=""></picture> **Extras** *(Server 2025)* — **Hotpatch ready** turns on Virtualization-based security at first boot (Microsoft's documented registry switch) and keeps Secure Boot on, which Hotpatch needs. VBS starts after the next restart. Standard and Datacenter then get Hotpatch switched on in Azure Arc; Datacenter: Azure Edition has it on by default.
+- <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/extras-dark.svg"><img src=".github/assets/icons/extras-light.svg" width="16" alt=""></picture> **Extras** *(Server 2025)* — **Hotpatch ready** turns on Virtualization-based security at first boot (Microsoft's documented registry switch) and keeps Secure Boot on, which Hotpatch needs. The VM restarts once, five minutes after provisioning, so VBS runs (a deferred domain join does that restart instead). Standard and Datacenter then get Hotpatch switched on in Azure Arc; Datacenter: Azure Edition has it on by default.
 - <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/extensions-dark.svg"><img src=".github/assets/icons/extensions-light.svg" width="16" alt=""></picture> **Roles &amp; Features** *(Server)* — tick a role, get what the Add Roles wizard would install: role services nested, management tools alongside, sixteen roles from AD DS to WSUS. Windows features (Failover Clustering, MPIO, .NET 3.5…) sit beside them.
 - <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/fod-dark.svg"><img src=".github/assets/icons/fod-light.svg" width="16" alt=""></picture> **RSAT tools** *(client)* — the management consoles a workstation administers the lab from. **Hyper-V Management Tools** heads the list (Hyper-V Manager, `vmconnect`, the Hyper-V module — the platform stays off); it is an in-box optional feature rather than a Features on Demand capability, so it installs offline out of the image with no ISO. Everything under it is RSAT and wants the ISO described further down. *PAW essentials* ticks the privileged-workstation set, Hyper-V included.
 - <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/client-apps-dark.svg"><img src=".github/assets/icons/client-apps-light.svg" width="16" alt=""></picture> **Built-in apps** *(client)* — strips the provisioned Store apps offline, before first boot. Every app is individually tickable — all 43 by default, an "All apps" master row for the whole set — and a protected list (Store, Terminal, Notepad, Photos…) is never offered. All ticked exports the compact `removeBuiltInApps: true`; a custom pick exports `removeApps` with just those package ids.
@@ -722,6 +722,16 @@ Two auth modes:
 
 Keep the secret out of `config.json` entirely with `-ArcServicePrincipalPath`.
 
+**Azure benefits for Windows Server** on a principal attests Software Assurance for every
+Windows Server VM it onboards, right after the connect. That activates
+[Windows Server Management enabled by Azure Arc](https://learn.microsoft.com/azure/azure-arc/servers/windows-server-management-overview)
+— Update Manager, Change Tracking and Inventory, Machine Configuration, Windows Admin Center
+in Azure and more at no extra cost. The tick is your attestation: the licences need active
+Software Assurance or must be subscription licences, and the VM must be activated with a real
+licence (evaluation editions are not eligible). Linux and Windows 11 VMs are skipped; a
+refused attestation is logged and holds nothing up. A service principal needs one more role
+for it — see the setup below.
+
 For **host context**, check the host before building:
 
 ```powershell
@@ -748,6 +758,22 @@ az ad sp create-for-rbac --name "arc-vm-onboarding" --skip-assignment --years 1
 az role assignment create \
   --assignee <appId> \
   --role "Azure Connected Machine Onboarding" \
+  --scope "/subscriptions/<subscriptionId>/resourceGroups/rg-arc-servers"
+
+# Only for "Azure benefits for Windows Server": the Onboarding role cannot write a
+# licence profile, and the built-in role that can also deletes machines and runs commands.
+az role definition create --role-definition '{
+  "Name": "Arc Windows Server Benefits Attestation",
+  "Description": "Attest Software Assurance on Arc-enabled servers.",
+  "Actions": [
+    "Microsoft.HybridCompute/machines/licenseProfiles/read",
+    "Microsoft.HybridCompute/machines/licenseProfiles/write"
+  ],
+  "AssignableScopes": ["/subscriptions/<subscriptionId>"]
+}'
+az role assignment create \
+  --assignee <appId> \
+  --role "Arc Windows Server Benefits Attestation" \
   --scope "/subscriptions/<subscriptionId>/resourceGroups/rg-arc-servers"
 
 # Once per subscription — skipping this is the #1 cause of "azcmagent connect failed (exit 42)"

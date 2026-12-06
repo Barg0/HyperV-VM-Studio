@@ -807,6 +807,37 @@ function Connect-GuestProvisionAzureArc {
         if (-not $connected) {
             Write-Log "Azure Arc connect did not succeed after $maxAttempts attempt(s)" -Tag "Error"
         }
+
+        # Azure benefits (Windows Server Management enabled by Azure Arc): attest Software
+        # Assurance with one PUT on the machine's licenseProfile, as the same principal
+        # while its secret is still in memory. It needs licenseProfiles/write, which the
+        # Onboarding role does not carry - the README has the custom role. Windows Server
+        # only (ProductType 1 is a client), and never fatal.
+        if ($connected -and [bool]$ArcConfig.softwareAssurance -and
+            (Get-CimInstance -ClassName Win32_OperatingSystem).ProductType -ne 1) {
+            try {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+                $token = (Invoke-RestMethod -Method Post -Uri "https://login.microsoftonline.com/$tenantId/oauth2/v2.0/token" -Body @{
+                        grant_type    = "client_credentials"
+                        client_id     = $appId
+                        client_secret = $secret
+                        scope         = "https://management.azure.com/.default"
+                    } -ErrorAction Stop).access_token
+                $uri = "https://management.azure.com/subscriptions/$subscriptionId/resourceGroups/$resourceGroup" +
+                    "/providers/Microsoft.HybridCompute/machines/$env:COMPUTERNAME/licenseProfiles/default?api-version=2023-10-03-preview"
+                $body = @{ location = $location; properties = @{ softwareAssurance = @{ softwareAssuranceCustomer = $true } } } |
+                    ConvertTo-Json -Depth 4
+                $null = Invoke-RestMethod -Method Put -Uri $uri -Headers @{ Authorization = "Bearer $token" } `
+                    -ContentType "application/json" -Body $body -ErrorAction Stop
+                $state.arc.softwareAssurance = "attested"
+                Write-Log "Azure benefits: Software Assurance attested" -Tag "Ok"
+            }
+            catch {
+                # ErrorDetails carries Azure's own sentence - a 403 names the missing action.
+                $state.arc.softwareAssurance = "failed"
+                Write-Log "Azure benefits: attestation failed: $($_.Exception.Message) $($_.ErrorDetails.Message)" -Tag "Error"
+            }
+        }
     }
     finally {
         if (Test-Path -LiteralPath $arcConnectConfigPath) {
@@ -1200,6 +1231,15 @@ try {
 
     if ($restartNeeded) {
         Write-Log "Restart required to finish the feature installation or start VBS" -Tag "Warn"
+    }
+
+    # VBS only runs after a restart, and Hotpatch cannot be switched on in Azure Arc before
+    # it does. A deferred domain join restarts the VM anyway; without one, do it here -
+    # delayed, because SetupComplete must never reboot and is still running this script.
+    if ($state.hotpatchReady -eq "configured" -and
+        -not ($null -ne $state.domainJoin -and [bool]$state.domainJoin.taskRegistered)) {
+        & shutdown.exe /r /t 300 /c "Restart to start Virtualization-based security (Hotpatch ready)" | Out-Null
+        Write-Log "Restart scheduled in 5 minutes so VBS starts" -Tag "Info"
     }
 
     # Only after a success. A failed run keeps script and manifest, so it can be run

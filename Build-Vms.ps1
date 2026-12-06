@@ -3269,6 +3269,7 @@ function Get-EffectiveAzureArcConfig {
     $authMode = ([string]$sa.authMode).Trim()
     $servicePrincipalAppId = ([string]$sa.servicePrincipalAppId).Trim()
     $servicePrincipalSecret = Convert-ToPlainText -Value $sa.servicePrincipalSecret
+    $softwareAssurance = $false
 
     # Catalog shape: principalId -> azureArcPrincipals[] (overlay; keep inline as fallback)
     if (-not [string]::IsNullOrWhiteSpace($principalId)) {
@@ -3304,6 +3305,7 @@ function Get-EffectiveAzureArcConfig {
             if (-not [string]::IsNullOrWhiteSpace($cAuth)) { $authMode = $cAuth }
             if (-not [string]::IsNullOrWhiteSpace($cApp)) { $servicePrincipalAppId = $cApp }
             if (-not [string]::IsNullOrWhiteSpace($cSecret)) { $servicePrincipalSecret = $cSecret }
+            $softwareAssurance = [bool]$principal.softwareAssurance
         }
     }
     elseif ($Defaults -and $Defaults.azureArc -and [bool]$Defaults.azureArc.available) {
@@ -3352,6 +3354,7 @@ function Get-EffectiveAzureArcConfig {
         location               = $location
         servicePrincipalAppId  = $servicePrincipalAppId
         servicePrincipalSecret = $servicePrincipalSecret
+        softwareAssurance      = $softwareAssurance
     }
 }
 
@@ -4177,6 +4180,8 @@ function Set-OfflineGuestProvisionPayload {
             resourceGroup         = [string]$arc.resourceGroup
             location              = [string]$arc.location
             servicePrincipalAppId = [string]$arc.servicePrincipalAppId
+            # Azure benefits: the guest attests Software Assurance right after its connect.
+            softwareAssurance     = [bool]$arc.softwareAssurance
         }
     }
 
@@ -6427,6 +6432,23 @@ function Connect-HostContextAzureArc {
             Connect-AzConnectedMachine -ResourceGroupName $arc.resourceGroup -Name $arcResourceName `
                 -Location $arc.location -SubscriptionId $arc.subscriptionId -PSSession $session -ErrorAction Stop
             Write-Log "Host Arc connected '$arcResourceName'" -Tag "Ok"
+
+            # Azure benefits (Windows Server Management enabled by Azure Arc): the Software
+            # Assurance attestation is one PUT on the machine's licenseProfile. Windows
+            # Server only - ProductType 1 is a client. Never fatal.
+            if ($arc.softwareAssurance -and
+                (Invoke-Command -Session $session -ScriptBlock { (Get-CimInstance Win32_OperatingSystem).ProductType }) -ne 1) {
+                $payload = @{ location = $arc.location; properties = @{ softwareAssurance = @{ softwareAssuranceCustomer = $true } } } |
+                    ConvertTo-Json -Depth 4
+                $reply = Invoke-AzRestMethod -Method PUT -Payload $payload -Path ("/subscriptions/$($arc.subscriptionId)/resourceGroups/$($arc.resourceGroup)" +
+                    "/providers/Microsoft.HybridCompute/machines/$arcResourceName/licenseProfiles/default?api-version=2023-10-03-preview") -ErrorAction Stop
+                if ($reply.StatusCode -ge 200 -and $reply.StatusCode -lt 300) {
+                    Write-Log "Azure benefits: Software Assurance attested for '$arcResourceName'" -Tag "Ok"
+                }
+                else {
+                    Write-Log "Azure benefits: attestation for '$arcResourceName' refused (HTTP $($reply.StatusCode)): $($reply.Content)" -Tag "Error"
+                }
+            }
         }
         finally {
             Remove-PSSession -Session $session -ErrorAction SilentlyContinue

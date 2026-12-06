@@ -4084,7 +4084,8 @@ function createAzureArcPrincipal(partial) {
     location: "westeurope",
     authMode: "servicePrincipal",
     servicePrincipalAppId: "",
-    servicePrincipalSecret: ""
+    servicePrincipalSecret: "",
+    softwareAssurance: false
   }, partial || {});
   delete a.name;
   return a;
@@ -5587,6 +5588,7 @@ function buildConfig() {
       row.servicePrincipalAppId = a.servicePrincipalAppId || "";
       if (a.servicePrincipalSecret) row.servicePrincipalSecret = a.servicePrincipalSecret;
     }
+    if (a.softwareAssurance) row.softwareAssurance = true;
     return row;
   });
 
@@ -7777,7 +7779,7 @@ function renderServerOptionalSection(s) {
     </div>
     <div class="section-body">
       <div class="toggle-grid" style="margin-top:12px">
-        ${toggle(`data-s="${esc(s._id)}" data-k="hotpatchReady"`, `Hotpatch ready${infoTip("Hotpatch ready", "Windows Server 2025: VBS is turned on at first boot and runs from the next restart - restart the VM once (a deferred domain join does that for you). Secure Boot is required, so it stays on. Hotpatch itself is switched on for the VM in Azure Arc.")}`, on)}
+        ${toggle(`data-s="${esc(s._id)}" data-k="hotpatchReady"`, `Hotpatch ready${infoTip("Hotpatch ready", "Windows Server 2025: VBS is turned on at first boot and the VM restarts once, five minutes after provisioning, so it runs (a deferred domain join does that restart instead). Secure Boot is required, so it stays on. Hotpatch itself is switched on for the VM in Azure Arc.")}`, on)}
       </div>
       ${arcNote ? `<p class="hint" style="margin-top:8px">${arcNote}</p>` : ""}
     </div>
@@ -9002,6 +9004,9 @@ function renderAzureArcBlade() {
                   <span class="hint">Optional in export — can also pass <code>-ArcServicePrincipalPath</code> at build time</span>`)}
               ` : `<p class="hint" style="align-self:end;padding-bottom:8px">Host must be signed in (<code>Connect-AzAccount</code>) when Build-Vms runs.</p>`}
             </div>
+            <div class="toggle-grid" style="grid-template-columns:1fr;margin-top:12px">
+              ${toggle(`data-arcp="${esc(a._id)}" data-ak="softwareAssurance"`, `Azure benefits for Windows Server${infoTip("Azure benefits for Windows Server", "Attests Software Assurance for every Windows Server VM this principal onboards. That activates Windows Server Management enabled by Azure Arc: Update Manager, Change Tracking and Inventory, Machine Configuration, Windows Admin Center in Azure, Best Practices Assessment and more at no extra cost. Turning it on is your attestation - only do so when the licences have active Software Assurance or are subscription licences. The VM must be activated with a real licence; evaluation editions are not eligible. A service principal needs the extra licenseProfiles role from the README. Linux and Windows 11 VMs are skipped.")}`, !!a.softwareAssurance)}
+            </div>
             <div class="section-head" style="margin:14px 0 6px">Attach virtual machines</div>
             ${ai === 0 ? `<div class="toggle-grid" style="grid-template-columns:1fr;margin-bottom:10px">
               ${toggle(`data-arcall="1"`, "Use for every virtual machine", allOn, !allOn && principalCount !== 1,
@@ -10079,6 +10084,7 @@ function renderReview() {
             kvRow("Region", azureRegionLabel(p.location)) +
             kvRow("Authentication", p.authMode === "hostContext" ? "Host context (az login on the host)" : "Service principal") +
             (p.authMode === "hostContext" ? "" : kvRow("Application ID", p.servicePrincipalAppId) + kvRow("Secret", p.servicePrincipalSecret ? "Set" : "")) +
+            kvRow("Azure benefits", p.softwareAssurance ? "Software Assurance attested (Windows Server)" : "") +
             kvRow("Used by", (azureArcAllVmsPrincipal() ? "Every VM in this config" : serversForArcPrincipal(p.id).map(serverDisplayName).join(", ")))
           )).join("")
         : `<p class="hint">No Arc principals — nothing gets onboarded to Azure Arc.</p>`, "", false)}
@@ -12149,7 +12155,7 @@ document.getElementById("main").addEventListener("change", e => {
     const a = state.azureArcPrincipals.find(x => x._id === arcpChange);
     const ak = e.target.getAttribute("data-ak");
     if (a && ak) {
-      a[ak] = e.target.value;
+      a[ak] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
       if (ak === "authMode") scheduleRender();
     }
     return;
