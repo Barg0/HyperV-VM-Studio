@@ -16,6 +16,8 @@
       Check   list every VM and what is out of place
       Sort    pick the misplaced VMs and move them
       Balance spread the VMs evenly over the shared volumes (two volumes or more)
+      Move    pick VMs on one shared volume and move them to another
+      Nodes   spread the running VMs evenly over the cluster's nodes (live migration)
     Moves use Move-VMStorage. A running VM is moved live - the same live storage
     migration Hyper-V Manager's "Move..." runs; -ShutDown, or the menu's "Shut down
     first", shuts it down (gracefully, never forced), moves it cold and starts it again. Folders left empty behind are removed, never a host
@@ -26,7 +28,16 @@
     Volume stays on that volume, in ClusterStorage\<volume>\vms\<name>\ and
     ClusterStorage\<volume>\vhd\<name>\ - always those two names, in lower case. Nothing
     crosses from one volume to another unless -VmPath / -VhdPath say where everything
-    belongs, or Balance is asked for.
+    belongs, or Balance or Move is asked for.
+
+    Move lists the VMs with anything on one shared volume; the ones picked go to the
+    volume chosen, whole - configuration and every disk - into its vms\<name>\ and
+    vhd\<name>\, live unless shut down first.
+
+    Nodes is about which node runs a VM, not where its files are. It evens out the
+    memory the running VMs hold, as a share of each node's memory. Clustered, running
+    VMs move, by live migration, and only to a node with the memory free to take them.
+    The plan is shown before anything moves.
 
     Balance makes every shared volume as full, in percent, as the others. A disk counts
     with the size it can grow to, not the size it has today; a whole VM moves, never
@@ -34,7 +45,7 @@
 
     Microsoft Defender: the VM and disk folders are added to the path exclusions on every
     node where they are missing - Defender excludes Hyper-V's default paths by itself, and
-    no others. Check reports what is missing; Sort and Balance add it. A VM on another node is moved through that node; its files have to be on
+    no others. Check reports what is missing; Sort, Balance and Move add it. A VM on another node is moved through that node; its files have to be on
     shared volumes for that.
 
     Left alone, and said why:
@@ -64,6 +75,10 @@ param (
     # the others - counting every disk at the size it can grow to. Whole VMs move, to
     # another volume. With -ListOnly: the plan only. -VmName: only these may move.
     [switch]$Balance,
+    # Spread the running, clustered VMs over the cluster's nodes by live migration, so
+    # each node's memory is used to the same degree. With -ListOnly:
+    # the plan only. -VmName: only these may move. Needs -Force to move.
+    [switch]$BalanceNodes,
     # Shut running VMs down before moving them, and start them again. Default: live.
     [switch]$ShutDown,
     # Required in parameter mode; without it the plan is printed and nothing moves.
@@ -1832,20 +1847,37 @@ function Invoke-MoveWithProgress {
         $done = [int64]0
         $percent = 0
         $vmId = ([string]$Placement.Id).ToUpperInvariant()
-        while ($job.State -eq "Running" -or $job.State -eq "NotStarted") {
-            # JobState 4 is Running; VirtualSystemName is the VM's GUID. A finished job
-            # from an earlier move of the same VM reads 100 and must not count.
-            $cim = @{ Namespace = "root\virtualization\v2"; ClassName = "Msvm_MigrationJob"; ErrorAction = "SilentlyContinue" }
-            if (-not (Test-IsThisNode -Node $Placement.Node)) { $cim.ComputerName = $Placement.Node }
-            $hv = Get-CimInstance @cim |
-                Where-Object { $_.JobState -eq 4 -and ([string]$_.VirtualSystemName).ToUpperInvariant() -eq $vmId } |
-                Select-Object -First 1
-            if ($hv -and [int]$hv.PercentComplete -gt $percent) { $percent = [int]$hv.PercentComplete }
-            $done = [int64]($total * $percent / 100)
-            $rate = 0.0
-            if ($clock.Elapsed.TotalSeconds -gt 0.5) { $rate = $done / $clock.Elapsed.TotalSeconds }
-            Write-DownloadProgressLine -BytesRead $done -TotalBytes $total -BytesPerSecond $rate -Activity "moving"
-            Start-Sleep -Milliseconds 200
+        # Asking Hyper-V is the only part of the bar that costs anything, so it is kept
+        # small: one connection for the whole move instead of one per question (to
+        # another node each was a WinRM logon), Hyper-V picks the running jobs and
+        # sends two properties instead of every job it remembers with all of them, and
+        # it is asked once a second - a whole percent of a large disk takes longer than
+        # that anyway. The mouth still moves five times a second: that is only paint.
+        # JobState 4 is Running; VirtualSystemName is the VM's GUID. A finished job
+        # from an earlier move of the same VM reads 100 and must not count.
+        $sessionArgs = @{ ErrorAction = "SilentlyContinue" }
+        if (-not (Test-IsThisNode -Node $Placement.Node)) { $sessionArgs.ComputerName = $Placement.Node }
+        $session = New-CimSession @sessionArgs
+        $asked = -1.0
+        try {
+            while ($job.State -eq "Running" -or $job.State -eq "NotStarted") {
+                if ($session -and ($clock.Elapsed.TotalSeconds - $asked) -ge 1) {
+                    $asked = $clock.Elapsed.TotalSeconds
+                    $hv = Get-CimInstance -CimSession $session -Namespace "root\virtualization\v2" -ErrorAction SilentlyContinue `
+                            -Query "SELECT PercentComplete, VirtualSystemName FROM Msvm_MigrationJob WHERE JobState = 4" |
+                        Where-Object { ([string]$_.VirtualSystemName).ToUpperInvariant() -eq $vmId } |
+                        Select-Object -First 1
+                    if ($hv -and [int]$hv.PercentComplete -gt $percent) { $percent = [int]$hv.PercentComplete }
+                }
+                $done = [int64]($total * $percent / 100)
+                $rate = 0.0
+                if ($clock.Elapsed.TotalSeconds -gt 0.5) { $rate = $done / $clock.Elapsed.TotalSeconds }
+                Write-DownloadProgressLine -BytesRead $done -TotalBytes $total -BytesPerSecond $rate -Activity "moving"
+                Start-Sleep -Milliseconds 200
+            }
+        }
+        finally {
+            if ($session) { Remove-CimSession -CimSession $session -ErrorAction SilentlyContinue }
         }
         $clock.Stop()
         $average = 0.0
@@ -2236,18 +2268,257 @@ function Invoke-BalanceWizard {
     $script:balanceTarget = @{}
 }
 
+function Invoke-MoveWizard {
+    # VMs on one shared volume, picked, to another: Balance's own mechanism - a target
+    # volume per VM, measured and moved by Sort's machinery - with the choice made by hand.
+    # Free space as it is now, not as it was before an earlier move in this session.
+    $script:cluster = Get-ClusterContext
+    $status = Get-RootStatusLines
+    $placements = @(Get-AllPlacements -Roots $script:roots)
+    $volumeItem = {
+        param([string]$Root)
+        $key = Get-PathKey $Root
+        $count = @($placements | Where-Object { @(@($_.ConfigPath) + @($_.DiskPaths) | Where-Object { (Get-VolumeRootOf -Path $_) -eq $Root }).Count -gt 0 }).Count
+        [pscustomobject]@{ Id = $Root; Label = ("{0,-14} {1,3} VM(s)   {2} free of {3}" -f (Split-Path -Leaf $Root), $count, (Format-ByteSize $script:cluster.VolumeFree[$key]), (Format-ByteSize $script:cluster.VolumeSize[$key])) }
+    }
+    $back = [pscustomobject]@{ Id = "back"; Label = "Back" }
+
+    $source = Show-Menu -Title "Move VMs" -StatusLines $status -Question "Move VMs away from which shared volume?" `
+        -Items (@($script:cluster.VolumeRoots | ForEach-Object { & $volumeItem $_ }) + $back)
+    if ($null -eq $source -or $source -eq "back") { return }
+
+    $movable = @()
+    foreach ($p in $placements) {
+        if (@(@($p.ConfigPath) + @($p.DiskPaths) | Where-Object { (Get-VolumeRootOf -Path $_) -eq $source }).Count -eq 0) { continue }
+        # Half a VM is never moved: one that keeps a disk behind stays whole where it is.
+        $why = @($p.Blocked) + @($p.Skipped) | Select-Object -First 1
+        if ($why) { Write-Log "    stays where it is: $($p.Name) - $why" -Tag "Info"; continue }
+        $movable += $p
+    }
+    if ($movable.Count -eq 0) {
+        Write-Log "No VM on $(Split-Path -Leaf $source) that can be moved" -Tag "Info"
+        return
+    }
+
+    $items = @($movable | ForEach-Object {
+        $bytes = [int64]0
+        foreach ($path in @($_.DiskPaths)) { try { $bytes += (Get-Item -LiteralPath $path -ErrorAction Stop).Length } catch { } }
+        [pscustomobject]@{ Id = $_.Id; Label = ("{0,-24} {1,-10} {2,-10} {3}" -f $_.Name, $_.State, "$(@($_.DiskPaths).Count) disk(s)", (Format-ByteSize $bytes)) }
+    })
+    $picked = Show-MultiSelectMenu -Title "Move VMs" -StatusLines $status `
+        -Question "Which VMs should leave $(Split-Path -Leaf $source)? Space toggles, Enter confirms." -Items $items
+    if ($null -eq $picked -or @($picked).Count -eq 0) { return }
+
+    $others = @($script:cluster.VolumeRoots | Where-Object { $_ -ne $source })
+    $target = $others[0]
+    if ($others.Count -gt 1) {
+        $target = Show-Menu -Title "Move VMs" -StatusLines $status -Question "Move $(@($picked).Count) VM(s) to which shared volume?" `
+            -Items (@($others | ForEach-Object { & $volumeItem $_ }) + $back)
+        if ($null -eq $target -or $target -eq "back") { return }
+    }
+
+    try {
+        foreach ($id in @($picked)) { $script:balanceTarget[[string]$id] = [string]$target }
+        # Measured again, now against the volume they are sent to.
+        $measured = @(Get-AllPlacements -Roots $script:roots | Where-Object { $script:balanceTarget.ContainsKey([string]$_.Id) })
+        Write-PlacementReport -Placements $measured
+        $chosen = @($measured | Where-Object Status -eq "misplaced")
+        if ($chosen.Count -eq 0) { return }
+        $shutDown = Read-MoveMode -Placements $chosen -Title "Move VMs"
+        if ($null -eq $shutDown) { return }
+        $copy = [int64](($chosen | Measure-Object -Property MoveBytes -Sum).Sum)
+        $answer = Show-YesNoMenu -Title "Move $($chosen.Count) VM(s) from $(Split-Path -Leaf $source) to $(Split-Path -Leaf $target) now ($(Format-ByteSize $copy) to copy)?" -DefaultId "yes" -StatusLines $status
+        if ($answer -ne "yes") { return }
+        Add-DefenderExclusions
+        Repair-VolumeFolderCase
+        [void](Start-PlacementMoves -Placements $chosen -ShutDownFirst $shutDown)
+    }
+    finally {
+        $script:balanceTarget = @{}
+    }
+}
+
+# ---------------------------[ Nodes ]---------------------------
+function Get-NodePlan {
+    <#
+        Which running VMs to live-migrate to which node so that every node carries the
+        same share of the load.
+
+        The load is memory, as a share of what the node has: what its running VMs hold
+        right now (assigned - for dynamic memory that is what the VM has, not what it
+        may ask for). Processors are not looked at: memory is what a node runs out of.
+        How uneven the cluster is, is the spread of that share over the nodes relative
+        to its average: a cluster of unequal nodes is even when each is used to the
+        same degree, not when each has the same number of VMs.
+
+        Step by step the migration is taken that evens the nodes out most; between two
+        that do the same, the one with less memory to copy. It stops when no migration
+        helps. Each VM moves once at most, and never to a node without the memory free.
+
+        Counted where they are, never moved: VMs that are not clustered. VMs that are
+        not running hold nothing and are left out.
+    #>
+    param(
+        # Only these VMs may move; empty = all.
+        [string[]]$Only = @()
+    )
+
+    $nodes = @{}
+    $candidates = @()
+    $left = @()
+    foreach ($name in $script:cluster.Nodes) {
+        $remote = @{}
+        if (-not (Test-IsThisNode -Node $name)) { $remote.ComputerName = $name }
+        try {
+            $vmHost = Get-VMHost @remote -ErrorAction Stop
+            $os = Get-CimInstance -ClassName Win32_OperatingSystem @remote -ErrorAction Stop
+            $running = @(Get-VM @remote -ErrorAction Stop | Where-Object { [string]$_.State -eq "Running" })
+        }
+        catch {
+            Write-Log "Node '$name' did not answer - it is left out, and nothing moves to or from it: $($_.Exception.Message)" -Tag "Warn"
+            continue
+        }
+        if ([int64]$vmHost.MemoryCapacity -le 0) { continue }
+        $node = [pscustomobject]@{
+            Name = $name; Memory = [int64]$vmHost.MemoryCapacity
+            # Win32_OperatingSystem counts in kilobytes.
+            Free = [int64]$os.FreePhysicalMemory * 1KB
+            Used = [int64]0; Count = 0; BeforeUsed = [int64]0; BeforeCount = 0
+        }
+        foreach ($vm in $running) {
+            $node.Used += [int64]$vm.MemoryAssigned; $node.Count++
+            $why = ""
+            if (-not [bool]$vm.IsClustered) { $why = "not a clustered VM" }
+            elseif ($Only.Count -gt 0 -and $Only -notcontains [string]$vm.Name) { $why = "not among the VMs named" }
+            if ($why) { $left += [pscustomobject]@{ Name = [string]$vm.Name; Why = $why }; continue }
+            $candidates += [pscustomobject]@{ Id = [string]$vm.Id; Name = [string]$vm.Name; Node = $name; Memory = [int64]$vm.MemoryAssigned }
+        }
+        $node.BeforeUsed = $node.Used; $node.BeforeCount = $node.Count
+        $nodes[$name] = $node
+    }
+
+    # Spread relative to the average: a cluster at 10 % and 20 % is as uneven as one
+    # at 40 % and 80 %.
+    $uneven = {
+        $shares = @($nodes.Values | ForEach-Object { $_.Used / $_.Memory })
+        $mean = ($shares | Measure-Object -Average).Average
+        if ($mean -le 0) { return 0.0 }
+        [math]::Sqrt((($shares | ForEach-Object { ($_ - $mean) * ($_ - $mean) }) | Measure-Object -Average).Average) / $mean
+    }
+    $shift = {
+        param($Vm, $From, $To)
+        $From.Used -= $Vm.Memory; $From.Count--; $From.Free += $Vm.Memory
+        $To.Used += $Vm.Memory; $To.Count++; $To.Free -= $Vm.Memory
+    }
+
+    $moves = @()
+    $moved = @{}
+    while ($nodes.Count -ge 2) {
+        $now = & $uneven
+        $best = $null
+        foreach ($c in $candidates) {
+            if ($moved.ContainsKey($c.Id)) { continue }
+            foreach ($target in @($nodes.Values)) {
+                if ($target.Name -eq $c.Node -or $c.Memory -gt $target.Free) { continue }
+                # Try it, measure, undo.
+                & $shift $c $nodes[$c.Node] $target
+                $after = & $uneven
+                & $shift $c $target $nodes[$c.Node]
+                # A migration has to be worth making: a hundredth of the average, at least.
+                if ($after -ge ($now - 0.01)) { continue }
+                if ($null -eq $best -or $after -lt ($best.After - 0.001) -or ([math]::Abs($after - $best.After) -le 0.001 -and $c.Memory -lt $best.Vm.Memory)) {
+                    $best = [pscustomobject]@{ Vm = $c; To = $target.Name; After = $after }
+                }
+            }
+        }
+        if ($null -eq $best) { break }
+        & $shift $best.Vm $nodes[$best.Vm.Node] $nodes[$best.To]
+        $moved[$best.Vm.Id] = $true
+        $moves += [pscustomobject]@{ Id = $best.Vm.Id; Name = $best.Vm.Name; From = $best.Vm.Node; To = $best.To; Memory = $best.Vm.Memory }
+    }
+
+    return [pscustomobject]@{
+        Nodes = @($nodes.Values | Sort-Object -Property Name)
+        Moves = $moves
+        Left  = $left
+    }
+}
+
+function Write-NodePlan {
+    param([object]$Plan)
+    Write-Log "Nodes - how much of each node's memory its running VMs hold:" -Tag "Info"
+    foreach ($n in $Plan.Nodes) {
+        $line = "    {0,-14} {1,5:N1} %  {2,3} VM(s)" -f $n.Name, (100.0 * $n.BeforeUsed / $n.Memory), $n.BeforeCount
+        if ($Plan.Moves.Count -gt 0) { $line += "  ->  {0,5:N1} %  {1,3} VM(s)" -f (100.0 * $n.Used / $n.Memory), $n.Count }
+        Write-Log ($line + "   of $(Format-ByteSize $n.Memory)") -Tag "Info"
+    }
+    if ($Plan.Nodes.Count -lt 2) {
+        Write-Log "Nothing to move: fewer than two nodes answered" -Tag "Warn"
+    }
+    elseif ($Plan.Moves.Count -eq 0) {
+        Write-Log "Nothing to move: no migration would bring the nodes closer together" -Tag "Ok"
+    }
+    else {
+        foreach ($m in $Plan.Moves) {
+            Write-Log ("    move {0,-22} {1} -> {2}   {3} memory" -f $m.Name, $m.From, $m.To, (Format-ByteSize $m.Memory)) -Tag "Warn"
+        }
+        Write-Log "$($Plan.Moves.Count) VM(s) to migrate live" -Tag "Info"
+    }
+    foreach ($l in $Plan.Left) { Write-Log "    stays where it is: $($l.Name) - $($l.Why)" -Tag "Info" }
+}
+
+function Start-NodeMoves {
+    # One at a time: a migration that fails says why, and the next ones still run.
+    param([object]$Plan)
+    $failed = 0
+    foreach ($m in $Plan.Moves) {
+        Write-Log "Migrating '$($m.Name)' live from $($m.From) to $($m.To) ($(Format-ByteSize $m.Memory) memory)" -Tag "Run"
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        try {
+            $group = Get-ClusterGroup -VMId ([guid]$m.Id) -ErrorAction Stop
+            $after = $group | Move-ClusterVirtualMachineRole -Node $m.To -MigrationType Live -ErrorAction Stop
+            # Checked rather than trusted: the cluster can leave a VM where it was without an error.
+            if (([string]$after.OwnerNode -split '\.')[0] -ne ($m.To -split '\.')[0]) { throw "it is on '$($after.OwnerNode)'" }
+            Write-Log "'$($m.Name)' now on $($m.To), in $($clock.Elapsed.ToString('hh\:mm\:ss\.ff'))" -Tag "Ok"
+        }
+        catch {
+            Write-Log "'$($m.Name)' was not migrated to $($m.To): $($_.Exception.Message)" -Tag "Error"
+            $failed++
+        }
+    }
+    if ($failed -gt 0) {
+        Write-Log "$failed of $($Plan.Moves.Count) VM(s) could not be migrated" -Tag "Error"
+        return $false
+    }
+    Write-Log "$($Plan.Moves.Count) VM(s) migrated" -Tag "Ok"
+    return $true
+}
+
+function Invoke-NodeWizard {
+    $plan = Get-NodePlan
+    Write-NodePlan -Plan $plan
+    if ($plan.Moves.Count -eq 0) { return }
+    $answer = Show-YesNoMenu -Title "Migrate $($plan.Moves.Count) VM(s) live to even out the nodes?" -DefaultId "no" -StatusLines (Get-RootStatusLines)
+    if ($answer -ne "yes") { return }
+    [void](Start-NodeMoves -Plan $plan)
+}
+
 function Start-InteractiveMenu {
     while ($true) {
         $main = Show-Menu -Title "Repair VM placement" -StatusLines (Get-RootStatusLines) -Question "What should be done?" -Items @(
             [pscustomobject]@{ Id = "check"; Label = "Check   list every VM and what is out of place" }
             [pscustomobject]@{ Id = "sort";  Label = "Sort    pick misplaced VMs and move them into place" }
             $(if ($script:roots.PerVolume -and $script:cluster.VolumeRoots.Count -ge 2) { [pscustomobject]@{ Id = "balance"; Label = "Balance spread the VMs evenly over the $($script:cluster.VolumeRoots.Count) shared volumes" } })
+            $(if ($script:roots.PerVolume -and $script:cluster.VolumeRoots.Count -ge 2) { [pscustomobject]@{ Id = "move"; Label = "Move    pick VMs on one shared volume and move them to another" } })
+            $(if ($script:cluster.IsCluster -and $script:cluster.Nodes.Count -ge 2) { [pscustomobject]@{ Id = "nodes"; Label = "Nodes   spread the running VMs evenly over the $($script:cluster.Nodes.Count) nodes (live migration)" } })
             [pscustomobject]@{ Id = "quit";  Label = "Quit" }
         )
         if ($null -eq $main -or $main -eq "quit") { Complete-Script -ExitCode 0 }
         if ($main -eq "check") { Write-HostChecks; Write-PlacementReport -Placements @(Get-AllPlacements -Roots $script:roots) }
         elseif ($main -eq "sort") { Invoke-SortWizard }
         elseif ($main -eq "balance") { Invoke-BalanceWizard }
+        elseif ($main -eq "move") { Invoke-MoveWizard }
+        elseif ($main -eq "nodes") { Invoke-NodeWizard }
     }
 }
 
@@ -2262,7 +2533,7 @@ try {
     Confirm-HyperVAvailable
 
     $script:cluster = Get-ClusterContext
-    # VM id -> the volume Balance sends it to; empty outside a balance run.
+    # VM id -> the volume Balance or Move sends it to; empty outside such a run.
     $script:balanceTarget = @{}
     $script:roots = Get-PlacementRoots
     Write-Log "VM path: $($script:roots.VmRoot)" -Tag "Info"
@@ -2278,6 +2549,22 @@ try {
     }
 
     $nameFilter = @($VmName | ForEach-Object { ([string]$_ -split ",") } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
+    if ($BalanceNodes.IsPresent) {
+        if (-not ($script:cluster.IsCluster -and $script:cluster.Nodes.Count -ge 2)) {
+            Write-Log "-BalanceNodes needs a failover cluster with two nodes up or more" -Tag "Error"
+            Complete-Script -ExitCode 1
+        }
+        $plan = Get-NodePlan -Only $nameFilter
+        Write-NodePlan -Plan $plan
+        if ($ListOnly.IsPresent -or $plan.Moves.Count -eq 0) { Complete-Script -ExitCode 0 }
+        if (-not $Force.IsPresent) {
+            Write-Log "Refusing to move without -Force in non-interactive mode. Re-run with -Force, or start the script without parameters for the menu." -Tag "Error"
+            Complete-Script -ExitCode 1
+        }
+        $ok = Start-NodeMoves -Plan $plan
+        Complete-Script -ExitCode $(if ($ok) { 0 } else { 1 })
+    }
 
     if ($Balance.IsPresent) {
         if (-not ($script:roots.PerVolume -and $script:cluster.VolumeRoots.Count -ge 2)) {
