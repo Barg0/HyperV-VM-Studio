@@ -18,6 +18,7 @@
       Balance spread the VMs evenly over the shared volumes (two volumes or more)
       Move    pick VMs on one shared volume and move them to another
       Nodes   spread the running VMs evenly over the cluster's nodes (live migration)
+      Local   pick VMs and move them to C:\hyper-v\vms\<name> and C:\hyper-v\vhd\<name>
     Moves use Move-VMStorage. A running VM is moved live - the same live storage
     migration Hyper-V Manager's "Move..." runs; -ShutDown, or the menu's "Shut down
     first", shuts it down (gracefully, never forced), moves it cold and starts it again. Folders left empty behind are removed, never a host
@@ -38,6 +39,10 @@
     memory the running VMs hold, as a share of each node's memory. Clustered, running
     VMs move, by live migration, and only to a node with the memory free to take them.
     The plan is shown before anything moves.
+
+    Local takes the VMs picked off wherever they are - a shared volume, another drive -
+    onto this host's own disk: C:\hyper-v\vms\<name>\ and C:\hyper-v\vhd\<name>\. Only
+    VMs running on this host are offered.
 
     Balance makes every shared volume as full, in percent, as the others. A disk counts
     with the size it can grow to, not the size it has today; a whole VM moves, never
@@ -1442,11 +1447,11 @@ function Get-RootFor {
     # Where a part belongs: on its own Cluster Shared Volume when it is on one and the
     # layout is per volume, under the one root otherwise.
     param([string]$Path, [string]$Default, [string]$Relative, [bool]$PerVolume, [string]$VmId = "")
+    # Balance, Move or Local decided where this VM belongs: all of it goes there.
+    if ($VmId -and $script:balanceTarget.ContainsKey($VmId)) {
+        return (Join-Path -Path $script:balanceTarget[$VmId] -ChildPath $Relative)
+    }
     if ($PerVolume) {
-        # Balance decided this VM belongs on another volume: all of it goes there.
-        if ($VmId -and $script:balanceTarget.ContainsKey($VmId)) {
-            return (Join-Path -Path $script:balanceTarget[$VmId] -ChildPath $Relative)
-        }
         $volume = Get-VolumeRootOf -Path $Path
         if ($volume) { return (Join-Path -Path $volume -ChildPath $Relative) }
     }
@@ -2338,6 +2343,55 @@ function Invoke-MoveWizard {
     }
 }
 
+function Invoke-LocalWizard {
+    # Picked VMs onto this host's own disk, under the one root Local always uses. The
+    # same mechanism as Move: a target per VM, measured and moved by Sort's machinery.
+    $status = Get-RootStatusLines
+    try {
+        foreach ($p in @(Get-AllPlacements -Roots $script:roots)) {
+            # The folders are made, checked and cleaned up from here, so "local" can
+            # only mean this host's disk.
+            if (-not (Test-IsThisNode -Node $p.Node)) { Write-Log "    not offered: $($p.Name) - it is on $($p.Node); run this script there" -Tag "Info"; continue }
+            # Half a VM is never moved: one that keeps a disk behind stays whole where it is.
+            $why = @($p.Blocked) + @($p.Skipped) | Select-Object -First 1
+            if ($why) { Write-Log "    stays where it is: $($p.Name) - $why" -Tag "Info"; continue }
+            $script:balanceTarget[[string]$p.Id] = $script:localRoot
+        }
+        # Measured against the local root: what is already there is "ok" and not offered.
+        $measured = @(Get-AllPlacements -Roots $script:roots | Where-Object { $script:balanceTarget.ContainsKey([string]$_.Id) })
+        foreach ($p in @($measured | Where-Object Status -eq "blocked")) { Write-Log "    cannot be moved: $($p.Name) - $($p.Blocked[0])" -Tag "Warn" }
+        $movable = @($measured | Where-Object Status -eq "misplaced")
+        if ($movable.Count -eq 0) {
+            Write-Log "No VM on this host to move to $($script:localRoot)" -Tag "Info"
+            return
+        }
+
+        $items = @($movable | ForEach-Object { [pscustomobject]@{ Id = $_.Id; Label = (Get-PlacementLabel -Placement $_) } })
+        $picked = Show-MultiSelectMenu -Title "Move locally" -StatusLines $status `
+            -Question "Which VMs should move to $($script:localRoot)? Space toggles, Enter confirms." -Items $items
+        if ($null -eq $picked -or @($picked).Count -eq 0) { return }
+        $chosen = @($movable | Where-Object { @($picked) -contains [string]$_.Id })
+
+        Write-PlacementReport -Placements $chosen
+        $shutDown = Read-MoveMode -Placements $chosen -Title "Move locally"
+        if ($null -eq $shutDown) { return }
+        $copy = [int64](($chosen | Measure-Object -Property MoveBytes -Sum).Sum)
+        $answer = Show-YesNoMenu -Title "Move $($chosen.Count) VM(s) to $($script:localRoot) now ($(Format-ByteSize $copy) to copy)?" -DefaultId "yes" -StatusLines $status
+        if ($answer -ne "yes") { return }
+
+        # Defender excludes Hyper-V's default paths only; these two are not among them.
+        if (Get-Command -Name "Add-MpPreference" -ErrorAction SilentlyContinue) {
+            $folders = @((Join-Path -Path $script:localRoot -ChildPath $script:roots.RelVm), (Join-Path -Path $script:localRoot -ChildPath $script:roots.RelVhd))
+            try { Add-MpPreference -ExclusionPath $folders -ErrorAction Stop }
+            catch { Write-Log "Defender exclusions for $($folders -join ', ') not added: $($_.Exception.Message)" -Tag "Warn" }
+        }
+        [void](Start-PlacementMoves -Placements $chosen -ShutDownFirst $shutDown)
+    }
+    finally {
+        $script:balanceTarget = @{}
+    }
+}
+
 # ---------------------------[ Nodes ]---------------------------
 function Get-NodePlan {
     <#
@@ -2511,6 +2565,7 @@ function Start-InteractiveMenu {
             $(if ($script:roots.PerVolume -and $script:cluster.VolumeRoots.Count -ge 2) { [pscustomobject]@{ Id = "balance"; Label = "Balance spread the VMs evenly over the $($script:cluster.VolumeRoots.Count) shared volumes" } })
             $(if ($script:roots.PerVolume -and $script:cluster.VolumeRoots.Count -ge 2) { [pscustomobject]@{ Id = "move"; Label = "Move    pick VMs on one shared volume and move them to another" } })
             $(if ($script:cluster.IsCluster -and $script:cluster.Nodes.Count -ge 2) { [pscustomobject]@{ Id = "nodes"; Label = "Nodes   spread the running VMs evenly over the $($script:cluster.Nodes.Count) nodes (live migration)" } })
+            [pscustomobject]@{ Id = "local"; Label = "Local   pick VMs and move them to $($script:localRoot)\vms and $($script:localRoot)\vhd on this host" }
             [pscustomobject]@{ Id = "quit";  Label = "Quit" }
         )
         if ($null -eq $main -or $main -eq "quit") { Complete-Script -ExitCode 0 }
@@ -2519,6 +2574,7 @@ function Start-InteractiveMenu {
         elseif ($main -eq "balance") { Invoke-BalanceWizard }
         elseif ($main -eq "move") { Invoke-MoveWizard }
         elseif ($main -eq "nodes") { Invoke-NodeWizard }
+        elseif ($main -eq "local") { Invoke-LocalWizard }
     }
 }
 
@@ -2533,8 +2589,11 @@ try {
     Confirm-HyperVAvailable
 
     $script:cluster = Get-ClusterContext
-    # VM id -> the volume Balance or Move sends it to; empty outside such a run.
+    # VM id -> the volume (or local root) Balance, Move or Local sends it to; empty
+    # outside such a run.
     $script:balanceTarget = @{}
+    # Where "Local" puts VMs: <root>\vms\<name> and <root>\vhd\<name> on this host.
+    $script:localRoot = "C:\hyper-v"
     $script:roots = Get-PlacementRoots
     Write-Log "VM path: $($script:roots.VmRoot)" -Tag "Info"
     Write-Log "VHD path: $($script:roots.VhdRoot)" -Tag "Info"

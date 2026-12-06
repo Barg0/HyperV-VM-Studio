@@ -77,7 +77,7 @@ Folders left empty behind are removed; host default folders, drive roots and a v
 own `vms` and `vhd` never are.
 
 Menu: `Check` (list every VM and what is out of place), `Sort` (pick the misplaced VMs,
-confirm, move) and, with two shared volumes or more, `Balance` and `Move`; on a cluster with two nodes or more, `Nodes`. A VM renamed to its FQDN
+confirm, move) and, with two shared volumes or more, `Balance` and `Move`; on a cluster with two nodes or more, `Nodes`; and always `Local`. A VM renamed to its FQDN
 keeps the short folder name it was built with.
 
 **On a failover cluster** it looks at every node that is up and sorts clustered VMs like any
@@ -117,6 +117,13 @@ than two. Each VM moves whole, configuration and every disk, into the target's
 `vms\<name>\` and `vhd\<name>\`, live unless "Shut down first" is picked. The plan and the
 bytes to copy are shown before the confirm, and the target's free space is checked. VMs
 with checkpoints, shared or pass-through disks are listed as staying.
+
+**Local** (menu only) moves the VMs you tick onto this host's own disk, whole:
+`C:\hyper-v\vms\<name>\` and `C:\hyper-v\vhd\<name>\`, live unless "Shut down first" is
+picked, with the free space on `C:` checked first and both folders added to Defender's
+exclusions. Only VMs on this host are offered — one on another node is moved by running
+the script there. Unless `C:\hyper-v\vms` and `C:\hyper-v\vhd` are also the host's Hyper-V
+default paths, Check lists such a VM as out of place afterwards and Sort would move it back.
 
 **Nodes** is about which node runs a VM, not where its files are. It evens out memory,
 as a share of what the node has: what its running VMs hold right now (assigned memory —
