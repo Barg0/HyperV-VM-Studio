@@ -9360,7 +9360,13 @@ function Install-WindowsRecoveryEnvironment {
             Write-Log "The $($candidate.Name) reagentc failed (exit $LASTEXITCODE): $(($output | Out-String).Trim())" -Tag "Warn"
         }
         if (-not $registered) {
-            throw "reagentc could not register WinRE on the recovery partition - the gold would have no recovery environment"
+            # Fallback only. A Server 2022 reagentc run from a full Windows answers for the
+            # host's own WinRE whatever /Target says ("already enabled", exit 183), so the
+            # image cannot be told where its WinRE is. Windows can find that out itself: it
+            # enables WinRE during specialize from the Winre.wim still in System32\Recovery.
+            # The copy made above goes, so that it finds the partition empty.
+            Remove-Item -LiteralPath (Join-Path -Path $accessPath -ChildPath "Recovery") -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Log "reagentc could not register WinRE from this host - left to Windows, which enables it at first boot" -Tag "Warn"
         }
     }
     finally {
