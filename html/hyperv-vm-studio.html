@@ -2954,7 +2954,6 @@ function imageRefusesSecureBoot(img) {
 /** Secure Boot as it will actually be built: the image gets a veto, the VM gets a say. */
 function effectiveSecureBoot(s) {
   if (imageRefusesSecureBoot(findImage(s && s.imageId))) return false;
-  if (hotpatchActive(s)) return true;
   return !!(s && s.enableSecureBoot);
 }
 
@@ -4085,7 +4084,8 @@ function createAzureArcPrincipal(partial) {
     authMode: "servicePrincipal",
     servicePrincipalAppId: "",
     servicePrincipalSecret: "",
-    softwareAssurance: false
+    softwareAssurance: false,
+    hotpatch: false
   }, partial || {});
   delete a.name;
   return a;
@@ -5594,6 +5594,7 @@ function buildConfig() {
       if (a.servicePrincipalSecret) row.servicePrincipalSecret = a.servicePrincipalSecret;
     }
     if (a.softwareAssurance) row.softwareAssurance = true;
+    if (a.hotpatch) row.hotpatch = true;
     return row;
   });
 
@@ -5705,7 +5706,6 @@ function buildConfig() {
       // An empty custom pick exports nothing - removal that removes no apps is off.
     }
     if (supportsAppCompatFod(s) && s.appCompatFod) row.appCompatFod = true;
-    if (hotpatchActive(s)) row.hotpatchReady = true;
     const wingetApps = wingetCapable(s) && s.wingetEnabled ? wingetList(s).filter(wingetIdOk) : [];
     if (wingetApps.length) row.wingetApps = wingetApps;
     // A licence travels only when it fits: right edition, a key that parses. Anything else
@@ -7761,36 +7761,6 @@ function renderServerRolesSection(s) {
 
 function renderServerArcSection(s) { return ""; }
 
-/* Extras: what a VM can be made ready for at first boot. Hotpatch - Windows Server 2025
-   only - needs VBS running and Secure Boot on (Microsoft's prerequisites for a Hyper-V
-   VM: Gen 2, UEFI, Secure Boot). GuestProvision turns VBS on; it runs from the next
-   restart. Hotpatch itself is switched on for the VM in Azure Arc. */
-function hotpatchCapable(s) {
-  return !isLinuxServer(s) && s.imageSource !== "custom" && String(s.imageId || "").startsWith("ws2025-");
-}
-function hotpatchActive(s) { return !!s && hotpatchCapable(s) && !!s.hotpatchReady; }
-function renderServerOptionalSection(s) {
-  if (!hotpatchCapable(s)) return "";
-  const open = isNestedOpen(s._id + "-optional", false);
-  const on = !!s.hotpatchReady;
-  const azureEdition = /^ws2025-datacenter-az-/.test(String(s.imageId || ""));
-  const arcNote = !on ? "" : azureEdition
-    ? "Datacenter: Azure Edition has Hotpatch on by default - no Arc needed."
-    : effectiveAzureArcPrincipal(s) ? "" : "Standard and Datacenter get Hotpatch through Azure Arc, and this VM is not onboarded - attach it on the Azure Arc blade, or switch Hotpatch on after onboarding it some other way.";
-  return `<div class="section collapsible ${open ? "" : "collapsed"}">
-    <div class="section-head" data-nested="${esc(s._id)}-optional">
-      <span class="section-chevron">${chevron()}</span><img src="${iconSrc("extras.svg")}" alt=""> Extras
-      <span class="section-meta">${on ? "Hotpatch ready" : "none"}</span>
-    </div>
-    <div class="section-body">
-      <div class="toggle-grid" style="margin-top:12px">
-        ${toggle(`data-s="${esc(s._id)}" data-k="hotpatchReady"`, `Hotpatch ready${infoTip("Hotpatch ready", "Windows Server 2025: VBS is turned on at first boot and the VM restarts once, five minutes after provisioning, so it runs (a deferred domain join does that restart instead). Secure Boot is required, so it stays on. Hotpatch itself is switched on for the VM in Azure Arc.")}`, on)}
-      </div>
-      ${arcNote ? `<p class="hint" style="margin-top:8px">${arcNote}</p>` : ""}
-    </div>
-  </div>`;
-}
-
 /* Applications from WinGet, installed at first boot by GuestProvision as SYSTEM,
    machine-wide, the newest version. The studio has no server to ask WinGet's catalog, so
    an app is its exact WinGet ID, typed in. Windows 11 and Server 2025 with Desktop
@@ -8590,7 +8560,6 @@ function renderServerCard(s) {
       </div>`}
 
       ${renderServerWingetSection(s)}
-      ${renderServerOptionalSection(s)}
       ${renderServerRolesSection(s)}
       ${renderServerAppsSection(s)}
 
@@ -8635,8 +8604,6 @@ function renderServerCard(s) {
             ${toggleWithWarn(`data-s="${esc(s._id)}" data-k="useDifferencingDisk"`, "Differencing disk", s.useDifferencingDisk, DIFF_DISK_TIP)}
             ${imageRefusesSecureBoot(img)
               ? toggle(`data-s="${esc(s._id)}" data-k="enableSecureBoot"`, "Secure Boot", false, true, "not possible on this image")
-              : hotpatchActive(s)
-              ? toggle(`data-s="${esc(s._id)}" data-k="enableSecureBoot"`, "Secure Boot", true, true, "required by Hotpatch ready")
               : toggle(`data-s="${esc(s._id)}" data-k="enableSecureBoot"`, "Secure Boot", s.enableSecureBoot)}
             ${isLinux ? "" : toggle(`data-s="${esc(s._id)}" data-k="enableVtpm"`, "vTPM (Win11)", s.enableVtpm)}
             ${toggle(`data-s="${esc(s._id)}" data-k="startAfterCreate"`, "Start after create", s.startAfterCreate)}
@@ -9011,6 +8978,7 @@ function renderAzureArcBlade() {
             </div>
             <div class="toggle-grid" style="grid-template-columns:1fr;margin-top:12px">
               ${toggle(`data-arcp="${esc(a._id)}" data-ak="softwareAssurance"`, `Azure benefits for Windows Server${infoTip("Azure benefits for Windows Server", "Attests Software Assurance for every Windows Server VM this principal onboards. That activates Windows Server Management enabled by Azure Arc: Update Manager, Change Tracking and Inventory, Machine Configuration, Windows Admin Center in Azure, Best Practices Assessment and more at no extra cost. Turning it on is your attestation - only do so when the licences have active Software Assurance or are subscription licences. The VM must be activated with a real licence; evaluation editions are not eligible. A service principal needs the extra licenseProfiles role from the README. Linux and Windows 11 VMs are skipped.")}`, !!a.softwareAssurance)}
+              ${toggle(`data-arcp="${esc(a._id)}" data-ak="hotpatch"`, `Enrol in Hotpatch${infoTip("Enrol in Hotpatch", "Enrols every Windows Server 2025 Standard or Datacenter VM this principal onboards in Hotpatch, right after the connect - security updates then install without a restart, apart from the baseline months. Azure wants Virtualization-based Security running, so the gold must be baked with Hotpatch ready (New-Vhdx, optional features) and the VM needs Secure Boot; a VM without is onboarded and left unenrolled, with a warning in the log. A service principal needs the extra licenseProfiles role from the README. Azure Edition has Hotpatch without Arc; other Windows versions and Linux are skipped.")}`, !!a.hotpatch)}
             </div>
             <div class="section-head" style="margin:14px 0 6px">Attach virtual machines</div>
             ${ai === 0 ? `<div class="toggle-grid" style="grid-template-columns:1fr;margin-bottom:10px">
@@ -10090,6 +10058,7 @@ function renderReview() {
             kvRow("Authentication", p.authMode === "hostContext" ? "Host context (az login on the host)" : "Service principal") +
             (p.authMode === "hostContext" ? "" : kvRow("Application ID", p.servicePrincipalAppId) + kvRow("Secret", p.servicePrincipalSecret ? "Set" : "")) +
             kvRow("Azure benefits", p.softwareAssurance ? "Software Assurance attested (Windows Server)" : "") +
+            kvRow("Hotpatch", p.hotpatch ? "Enrolled (Windows Server 2025, gold baked Hotpatch ready)" : "") +
             kvRow("Used by", (azureArcAllVmsPrincipal() ? "Every VM in this config" : serversForArcPrincipal(p.id).map(serverDisplayName).join(", ")))
           )).join("")
         : `<p class="hint">No Arc principals — nothing gets onboarded to Azure Arc.</p>`, "", false)}
@@ -12008,7 +11977,7 @@ document.getElementById("main").addEventListener("input", e => {
   }
   // Both re-render (warning banner / delay fields appear) — the change handler owns them.
   if (k === "nestedVirtualization" || k === "automaticStartEnabled" || k === "automaticStartAction" || k === "automaticStopAction") return;
-  if (k === "hotpatchReady" || k === "wingetEnabled" || k === "passwordNeverExpires") return;
+  if (k === "wingetEnabled" || k === "passwordNeverExpires") return;
   if (k === "automaticStartDelay") {
     s.automaticStartDelay = Math.max(0, Math.floor(Number(e.target.value) || 0));
     return;
@@ -12303,8 +12272,8 @@ document.getElementById("main").addEventListener("change", e => {
         return;
       }
       if (k === "nestedVirtualization") { s.nestedVirtualization = nestedVirtRequired(s) || e.target.checked; scheduleRender(); return; }
-      // Both re-render: Hotpatch locks Secure Boot on, WinGet shows its list.
-      if (k === "hotpatchReady" || k === "wingetEnabled") { s[k] = e.target.checked; scheduleRender(); return; }
+      // Re-renders: WinGet shows its list.
+      if (k === "wingetEnabled") { s[k] = e.target.checked; scheduleRender(); return; }
       if (k === "passwordNeverExpires") { s.passwordNeverExpires = e.target.checked; scheduleRender(); return; }
       if (k === "djDeferred") {
         s.domainJoin = s.domainJoin || { enabled: false, accountId: "", ouPath: "", mode: null };

@@ -3270,6 +3270,7 @@ function Get-EffectiveAzureArcConfig {
     $servicePrincipalAppId = ([string]$sa.servicePrincipalAppId).Trim()
     $servicePrincipalSecret = Convert-ToPlainText -Value $sa.servicePrincipalSecret
     $softwareAssurance = $false
+    $hotpatch = $false
 
     # Catalog shape: principalId -> azureArcPrincipals[] (overlay; keep inline as fallback)
     if (-not [string]::IsNullOrWhiteSpace($principalId)) {
@@ -3306,6 +3307,7 @@ function Get-EffectiveAzureArcConfig {
             if (-not [string]::IsNullOrWhiteSpace($cApp)) { $servicePrincipalAppId = $cApp }
             if (-not [string]::IsNullOrWhiteSpace($cSecret)) { $servicePrincipalSecret = $cSecret }
             $softwareAssurance = [bool]$principal.softwareAssurance
+            $hotpatch = [bool]$principal.hotpatch
         }
     }
     elseif ($Defaults -and $Defaults.azureArc -and [bool]$Defaults.azureArc.available) {
@@ -3355,6 +3357,7 @@ function Get-EffectiveAzureArcConfig {
         servicePrincipalAppId  = $servicePrincipalAppId
         servicePrincipalSecret = $servicePrincipalSecret
         softwareAssurance      = $softwareAssurance
+        hotpatch               = $hotpatch
     }
 }
 
@@ -4153,9 +4156,8 @@ function Set-OfflineGuestProvisionPayload {
             })
         azureArc                = $null
         domainJoin              = $null
-        # The VM card's Extras and Applications (WinGet). GuestProvision turns VBS on for
-        # Hotpatch and installs each app machine-wide; neither is ever fatal there.
-        hotpatchReady           = [bool]$Server.hotpatchReady
+        # The VM card's Applications (WinGet). GuestProvision installs each app
+        # machine-wide; never fatal there.
         # Both accounts the answer file gave the password to: this one and RID 500.
         passwordNeverExpires    = $passwordNeverExpires
         localUserName           = $(if (Test-BuiltInAdminOnly -Server $Server) { "" } else { Get-ServerLocalCredentialUser -Server $Server })
@@ -4182,6 +4184,9 @@ function Set-OfflineGuestProvisionPayload {
             servicePrincipalAppId = [string]$arc.servicePrincipalAppId
             # Azure benefits: the guest attests Software Assurance right after its connect.
             softwareAssurance     = [bool]$arc.softwareAssurance
+            # Hotpatch: enrolled in the same call, where VBS is running (a gold baked
+            # "Hotpatch ready").
+            hotpatch              = [bool]$arc.hotpatch
         }
     }
 
@@ -4189,9 +4194,6 @@ function Set-OfflineGuestProvisionPayload {
     $manifestJson = $manifest | ConvertTo-Json -Depth 6
     [System.IO.File]::WriteAllText((Join-Path -Path $guestProvisionDir -ChildPath "manifest.json"), $manifestJson, $utf8NoBom)
     if (-not $Refresh) {
-        if ($manifest.hotpatchReady) {
-            Write-Log "Hotpatch ready: VBS is turned on at first boot and runs from the next restart" -Tag "Run"
-        }
         if ($manifest.wingetApps.Count) {
             Write-Log "WinGet at first boot: $(@($manifest.wingetApps | ForEach-Object { $_.id }) -join ', ')" -Tag "Run"
         }
@@ -6433,20 +6435,46 @@ function Connect-HostContextAzureArc {
                 -Location $arc.location -SubscriptionId $arc.subscriptionId -PSSession $session -ErrorAction Stop
             Write-Log "Host Arc connected '$arcResourceName'" -Tag "Ok"
 
-            # Azure benefits (Windows Server Management enabled by Azure Arc): the Software
-            # Assurance attestation is one PUT on the machine's licenseProfile. Windows
-            # Server only - ProductType 1 is a client. Never fatal.
-            if ($arc.softwareAssurance -and
-                (Invoke-Command -Session $session -ScriptBlock { (Get-CimInstance Win32_OperatingSystem).ProductType }) -ne 1) {
-                $payload = @{ location = $arc.location; properties = @{ softwareAssurance = @{ softwareAssuranceCustomer = $true } } } |
-                    ConvertTo-Json -Depth 4
+            # Azure benefits (Windows Server Management enabled by Azure Arc) and Hotpatch:
+            # the Software Assurance attestation and the Hotpatch enrolment are one PUT on
+            # the machine's licenseProfile. Windows Server only - ProductType 1 is a client.
+            # Hotpatch through Arc is Server 2025 Standard and Datacenter with VBS running
+            # (a gold baked "Hotpatch ready"). Never fatal.
+            $guest = Invoke-Command -Session $session -ScriptBlock {
+                $os = Get-CimInstance Win32_OperatingSystem
+                $vbs = 0
+                try { $vbs = [int](Get-CimInstance -Namespace "root\Microsoft\Windows\DeviceGuard" -ClassName Win32_DeviceGuard -ErrorAction Stop).VirtualizationBasedSecurityStatus } catch { }
+                [pscustomobject]@{
+                    IsServer        = $os.ProductType -ne 1
+                    HotpatchCapable = $os.ProductType -ne 1 -and [int]$os.BuildNumber -ge 26100 -and $os.Caption -notmatch 'Azure Edition'
+                    VbsRunning      = $vbs -eq 2
+                }
+            }
+            $attest = [bool]$arc.softwareAssurance -and $guest.IsServer
+            $enrol = [bool]$arc.hotpatch -and $guest.HotpatchCapable -and $guest.VbsRunning
+            if ([bool]$arc.hotpatch -and $guest.HotpatchCapable -and -not $guest.VbsRunning) {
+                Write-Log "Hotpatch: VBS is not running in '$VmName', so it is not enrolled - bake the gold with 'Hotpatch ready' (the VM needs Secure Boot), or run toolbox\Enable-HotpatchReady.ps1 and enable Hotpatch in Azure" -Tag "Warn"
+            }
+            if ($attest -or $enrol) {
+                # PUT replaces the profile, so both parts travel together. A PUT takes
+                # "Enabled" - "Enable" is the PATCH spelling.
+                $properties = @{}
+                if ($attest) { $properties.softwareAssurance = @{ softwareAssuranceCustomer = $true } }
+                if ($enrol) {
+                    $properties.productProfile = @{
+                        productType     = "WindowsServer"
+                        productFeatures = @(@{ name = "Hotpatch"; subscriptionStatus = "Enabled" })
+                    }
+                }
+                $payload = @{ location = $arc.location; properties = $properties } | ConvertTo-Json -Depth 6
+                $what = @($(if ($attest) { "Software Assurance attested" }), $(if ($enrol) { "Hotpatch enrolled" }) | Where-Object { $_ }) -join ", "
                 $reply = Invoke-AzRestMethod -Method PUT -Payload $payload -Path ("/subscriptions/$($arc.subscriptionId)/resourceGroups/$($arc.resourceGroup)" +
                     "/providers/Microsoft.HybridCompute/machines/$arcResourceName/licenseProfiles/default?api-version=2023-10-03-preview") -ErrorAction Stop
                 if ($reply.StatusCode -ge 200 -and $reply.StatusCode -lt 300) {
-                    Write-Log "Azure benefits: Software Assurance attested for '$arcResourceName'" -Tag "Ok"
+                    Write-Log "Azure licence profile for '$arcResourceName': $what" -Tag "Ok"
                 }
                 else {
-                    Write-Log "Azure benefits: attestation for '$arcResourceName' refused (HTTP $($reply.StatusCode)): $($reply.Content)" -Tag "Error"
+                    Write-Log "Azure licence profile for '$arcResourceName' refused (HTTP $($reply.StatusCode)): $($reply.Content)" -Tag "Error"
                 }
             }
         }

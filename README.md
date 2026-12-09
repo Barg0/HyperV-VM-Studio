@@ -131,6 +131,7 @@ The UI language stays whatever the ISO shipped.
 | Prefer IPv4 over IPv6 — IPv6 stays on (`DisabledComponents` 0x20) | off | all |
 | Microsoft Edge Config | off | client + Server Desktop Experience |
 | Suppress Server Manager at logon | off | server |
+| Hotpatch ready — Virtualization-based Security on, running from the first boot of every VM (needs Secure Boot) | off | Server 2025 |
 | Suppress Welcome Experience / first sign-in animation | off | client |
 | Turn off Windows Spotlight — lock screen images, tips, consumer suggestions | off | client |
 | No web suggestions in the search box — Start search stays local | off | client |
@@ -590,7 +591,6 @@ summary line, so twelve machines still fit on a screen.
 ├─ <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/vnet-dark.svg"><img src=".github/assets/icons/vnet-light.svg" width="16" alt=""></picture> Network                        adapters, networks, VLANs
 ├─ <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/disk-dark.svg"><img src=".github/assets/icons/disk-light.svg" width="16" alt=""></picture> Disks                          data disks, formatted at first boot
 ├─ <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/winget-dark.svg"><img src=".github/assets/icons/winget-light.svg" width="16" alt=""></picture> Applications (WinGet)          installed at first boot
-├─ <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/extras-dark.svg"><img src=".github/assets/icons/extras-light.svg" width="16" alt=""></picture> Extras           <i>(2025)</i>     Hotpatch ready
 ├─ <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/extensions-dark.svg"><img src=".github/assets/icons/extensions-light.svg" width="16" alt=""></picture> Roles &amp; Features   <i>(Server)</i>   what the Add Roles wizard would install
 ├─ <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/client-apps-dark.svg"><img src=".github/assets/icons/client-apps-light.svg" width="16" alt=""></picture> Built-in apps    <i>(client)</i>   strip the provisioned Store apps
 ├─ <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/storage-dark.svg"><img src=".github/assets/icons/storage-light.svg" width="16" alt=""></picture> Storage paths                  per-VM overrides
@@ -618,7 +618,6 @@ summary line, so twelve machines still fit on a screen.
 
   <img src=".github/assets/blades/servers-disks.webp" width="640" alt="Adding a data disk: size, type, filesystem, volume label">
 - <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/winget-dark.svg"><img src=".github/assets/icons/winget-light.svg" width="16" alt=""></picture> **Applications (WinGet)** *(Windows 11, Server 2025 Desktop Experience)* — one WinGet ID per row, exactly as WinGet writes it (`7zip.7zip`, `Microsoft.PowerShell`). The studio has no server to search the catalog, so `winget search <name>` on any Windows PC gives you the ID. At first boot GuestProvision installs each one as SYSTEM, machine-wide, newest version; an app that fails is logged and the VM still comes up. The VM needs a way out to the internet.
-- <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/extras-dark.svg"><img src=".github/assets/icons/extras-light.svg" width="16" alt=""></picture> **Extras** *(Server 2025)* — **Hotpatch ready** turns on Virtualization-based security at first boot (Microsoft's documented registry switch) and keeps Secure Boot on, which Hotpatch needs. The VM restarts once, five minutes after provisioning, so VBS runs (a deferred domain join does that restart instead). Standard and Datacenter then get Hotpatch switched on in Azure Arc; Datacenter: Azure Edition has it on by default.
 - <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/extensions-dark.svg"><img src=".github/assets/icons/extensions-light.svg" width="16" alt=""></picture> **Roles &amp; Features** *(Server)* — tick a role, get what the Add Roles wizard would install: role services nested, management tools alongside, sixteen roles from AD DS to WSUS. Windows features (Failover Clustering, MPIO, .NET 3.5…) sit beside them.
 - <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/fod-dark.svg"><img src=".github/assets/icons/fod-light.svg" width="16" alt=""></picture> **RSAT tools** *(client)* — the management consoles a workstation administers the lab from. **Hyper-V Management Tools** heads the list (Hyper-V Manager, `vmconnect`, the Hyper-V module — the platform stays off); it is an in-box optional feature rather than a Features on Demand capability, so it installs offline out of the image with no ISO. Everything under it is RSAT and wants the ISO described further down. *PAW essentials* ticks the privileged-workstation set, Hyper-V included.
 - <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/client-apps-dark.svg"><img src=".github/assets/icons/client-apps-light.svg" width="16" alt=""></picture> **Built-in apps** *(client)* — strips the provisioned Store apps offline, before first boot. Every app is individually tickable — all 43 by default, an "All apps" master row for the whole set — and a protected list (Store, Terminal, Notepad, Photos…) is never offered. All ticked exports the compact `removeBuiltInApps: true`; a custom pick exports `removeApps` with just those package ids.
@@ -732,6 +731,13 @@ licence (evaluation editions are not eligible). Linux and Windows 11 VMs are ski
 refused attestation is logged and holds nothing up. A service principal needs one more role
 for it — see the setup below.
 
+**Enrol in Hotpatch** on a principal enrols every Windows Server 2025 Standard or Datacenter
+VM it onboards, in the same call. Azure wants Virtualization-based Security running, so bake
+the gold with **Hotpatch ready** (New-Vhdx, optional features) and leave Secure Boot on. A VM
+where VBS is not running is onboarded, left unenrolled and named in the log;
+`toolbox\Enable-HotpatchReady.ps1` turns VBS on in it afterwards. A service principal needs
+the same extra role as the benefits tick. Datacenter: Azure Edition has Hotpatch without Arc.
+
 For **host context**, check the host before building:
 
 ```powershell
@@ -760,11 +766,11 @@ az role assignment create \
   --role "Azure Connected Machine Onboarding" \
   --scope "/subscriptions/<subscriptionId>/resourceGroups/rg-arc-servers"
 
-# Only for "Azure benefits for Windows Server": the Onboarding role cannot write a
+# Only for "Azure benefits for Windows Server" and "Enrol in Hotpatch": the Onboarding role cannot write a
 # licence profile, and the built-in role that can also deletes machines and runs commands.
 az role definition create --role-definition '{
   "Name": "Arc Windows Server Benefits Attestation",
-  "Description": "Attest Software Assurance on Arc-enabled servers.",
+  "Description": "Attest Software Assurance and enrol in Hotpatch on Arc-enabled servers.",
   "Actions": [
     "Microsoft.HybridCompute/machines/licenseProfiles/read",
     "Microsoft.HybridCompute/machines/licenseProfiles/write"

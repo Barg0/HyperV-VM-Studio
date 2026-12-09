@@ -3,9 +3,9 @@
     Turns on Virtualization-based Security in a running Windows Server 2025, so that
     Hotpatch can be enabled for it.
 .DESCRIPTION
-    For a VM that was built without the studio's "Hotpatch ready" tick. Run it INSIDE the
-    machine, elevated. It writes the same two values GuestProvision.ps1 writes at first
-    boot for a ticked VM:
+    For a VM from a gold that was baked without "Hotpatch ready". Run it INSIDE the
+    machine, elevated. It writes the same two values New-Vhdx.ps1 bakes into a ticked
+    gold:
 
       HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard
         EnableVirtualizationBasedSecurity = 1

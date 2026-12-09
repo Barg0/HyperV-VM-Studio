@@ -808,13 +808,27 @@ function Connect-GuestProvisionAzureArc {
             Write-Log "Azure Arc connect did not succeed after $maxAttempts attempt(s)" -Tag "Error"
         }
 
-        # Azure benefits (Windows Server Management enabled by Azure Arc): attest Software
-        # Assurance with one PUT on the machine's licenseProfile, as the same principal
-        # while its secret is still in memory. It needs licenseProfiles/write, which the
-        # Onboarding role does not carry - the README has the custom role. Windows Server
-        # only (ProductType 1 is a client), and never fatal.
-        if ($connected -and [bool]$ArcConfig.softwareAssurance -and
-            (Get-CimInstance -ClassName Win32_OperatingSystem).ProductType -ne 1) {
+        # Azure benefits (Windows Server Management enabled by Azure Arc) and Hotpatch: the
+        # Software Assurance attestation and the Hotpatch enrolment are one PUT on the
+        # machine's licenseProfile, as the same principal while its secret is still in
+        # memory. It needs licenseProfiles/write, which the Onboarding role does not carry -
+        # the README has the custom role. Windows Server only (ProductType 1 is a client),
+        # and never fatal.
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem
+        $attest = [bool]$ArcConfig.softwareAssurance -and $os.ProductType -ne 1
+        # Hotpatch through Arc is Windows Server 2025 Standard and Datacenter (Azure Edition
+        # has it without Arc), and Azure wants VBS running - a gold baked "Hotpatch ready".
+        $enrol = $false
+        if ([bool]$ArcConfig.hotpatch -and $os.ProductType -ne 1 -and [int]$os.BuildNumber -ge 26100 -and $os.Caption -notmatch 'Azure Edition') {
+            $vbs = 0
+            try { $vbs = [int](Get-CimInstance -Namespace "root\Microsoft\Windows\DeviceGuard" -ClassName Win32_DeviceGuard -ErrorAction Stop).VirtualizationBasedSecurityStatus } catch { }
+            if ($vbs -eq 2) { $enrol = $true }
+            else {
+                $state.arc.hotpatch = "skipped"
+                Write-Log "Hotpatch: VBS is not running, so the VM is not enrolled - bake the gold with 'Hotpatch ready' (the VM needs Secure Boot), or run toolbox\Enable-HotpatchReady.ps1 and enable Hotpatch in Azure" -Tag "Warn"
+            }
+        }
+        if ($connected -and ($attest -or $enrol)) {
             try {
                 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
                 $token = (Invoke-RestMethod -Method Post -Uri "https://login.microsoftonline.com/$tenantId/oauth2/v2.0/token" -Body @{
@@ -825,17 +839,27 @@ function Connect-GuestProvisionAzureArc {
                     } -ErrorAction Stop).access_token
                 $uri = "https://management.azure.com/subscriptions/$subscriptionId/resourceGroups/$resourceGroup" +
                     "/providers/Microsoft.HybridCompute/machines/$env:COMPUTERNAME/licenseProfiles/default?api-version=2023-10-03-preview"
-                $body = @{ location = $location; properties = @{ softwareAssurance = @{ softwareAssuranceCustomer = $true } } } |
-                    ConvertTo-Json -Depth 4
+                # PUT replaces the profile, so both parts travel together. A PUT takes
+                # "Enabled" - "Enable" is the PATCH spelling.
+                $properties = @{}
+                if ($attest) { $properties.softwareAssurance = @{ softwareAssuranceCustomer = $true } }
+                if ($enrol) {
+                    $properties.productProfile = @{
+                        productType     = "WindowsServer"
+                        productFeatures = @(@{ name = "Hotpatch"; subscriptionStatus = "Enabled" })
+                    }
+                }
+                $body = @{ location = $location; properties = $properties } | ConvertTo-Json -Depth 6
                 $null = Invoke-RestMethod -Method Put -Uri $uri -Headers @{ Authorization = "Bearer $token" } `
                     -ContentType "application/json" -Body $body -ErrorAction Stop
-                $state.arc.softwareAssurance = "attested"
-                Write-Log "Azure benefits: Software Assurance attested" -Tag "Ok"
+                if ($attest) { $state.arc.softwareAssurance = "attested"; Write-Log "Azure benefits: Software Assurance attested" -Tag "Ok" }
+                if ($enrol) { $state.arc.hotpatch = "enrolled"; Write-Log "Hotpatch: enrolled in Azure Arc" -Tag "Ok" }
             }
             catch {
                 # ErrorDetails carries Azure's own sentence - a 403 names the missing action.
-                $state.arc.softwareAssurance = "failed"
-                Write-Log "Azure benefits: attestation failed: $($_.Exception.Message) $($_.ErrorDetails.Message)" -Tag "Error"
+                if ($attest) { $state.arc.softwareAssurance = "failed" }
+                if ($enrol) { $state.arc.hotpatch = "failed" }
+                Write-Log "Azure benefits / Hotpatch: the licence profile was refused: $($_.Exception.Message) $($_.ErrorDetails.Message)" -Tag "Error"
             }
         }
     }
@@ -1097,7 +1121,6 @@ $state = @{
     arc                = @{ attempted = $false; authMode = $null }
     domainJoin         = $null
     wingetApps         = @()
-    hotpatchReady      = $null
     passwordNeverExpires = @()
     completedUtc       = $null
     restartNeeded      = $false
@@ -1187,21 +1210,6 @@ try {
         catch { Write-Log "WinGet applications: $($_.Exception.Message)" -Tag "Error" }
     }
 
-    # Hotpatch ready (Windows Server 2025): VBS on, Secure Boot required - Microsoft's
-    # documented switch. VBS runs from the next restart.
-    if ([bool]$manifest.hotpatchReady) {
-        try {
-            $dg = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard"
-            New-Item -Path $dg -Force | Out-Null
-            Set-ItemProperty -Path $dg -Name EnableVirtualizationBasedSecurity -Value 1 -Type DWord
-            Set-ItemProperty -Path $dg -Name RequirePlatformSecurityFeatures -Value 1 -Type DWord
-            $state.hotpatchReady = "configured"
-            $restartNeeded = $true
-            Write-Log "VBS turned on for Hotpatch - it runs after the restart" -Tag "Info"
-        }
-        catch { $state.hotpatchReady = "failed"; Write-Log "Hotpatch ready: $($_.Exception.Message)" -Tag "Error" }
-    }
-
     # Password never expires: the provisioned local admin and the built-in Administrator
     # (by RID - it may be renamed). The answer file cannot set this on either.
     if ([bool]$manifest.passwordNeverExpires) {
@@ -1230,16 +1238,7 @@ try {
     Write-Log "Wrote state to '$stateFilePath'" -Tag "Ok"
 
     if ($restartNeeded) {
-        Write-Log "Restart required to finish the feature installation or start VBS" -Tag "Warn"
-    }
-
-    # VBS only runs after a restart, and Hotpatch cannot be switched on in Azure Arc before
-    # it does. A deferred domain join restarts the VM anyway; without one, do it here -
-    # delayed, because SetupComplete must never reboot and is still running this script.
-    if ($state.hotpatchReady -eq "configured" -and
-        -not ($null -ne $state.domainJoin -and [bool]$state.domainJoin.taskRegistered)) {
-        & shutdown.exe /r /t 300 /c "Restart to start Virtualization-based security (Hotpatch ready)" | Out-Null
-        Write-Log "Restart scheduled in 5 minutes so VBS starts" -Tag "Info"
+        Write-Log "Restart required to finish the feature installation" -Tag "Warn"
     }
 
     # Only after a success. A failed run keeps script and manifest, so it can be run

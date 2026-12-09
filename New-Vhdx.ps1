@@ -9,7 +9,9 @@
     firewall rules (each independently toggleable via -EnableRdp/-EnablePing,
     default on), and a machine-wide policy suppressing - on Server editions only -
     Server Manager auto-launch at logon (-SuppressServerManagerAtLogon, default
-    off), or - on client editions only - the Getting Started / Windows Welcome
+    off) and - on Windows Server 2025 only - Virtualization-based Security, the
+    prerequisite for Hotpatch (-HotpatchReady, default off), or
+    - on client editions only - the Getting Started / Windows Welcome
     Experience screen (-SuppressWelcomeExperience, default off) and the first
     sign-in animation (-SuppressFirstSignInAnimation, default off), Windows
     Spotlight (-DisableSpotlight, default off) and web suggestions in the search
@@ -162,6 +164,9 @@ param (
 
     [Parameter(HelpMessage = "On Server editions, bake a machine-wide policy suppressing Server Manager auto-launch at logon. No effect on client images. Default off.")]
     [bool]$SuppressServerManagerAtLogon = $false,
+
+    [Parameter(HelpMessage = "On Windows Server 2025, bake Virtualization-based Security on (Secure Boot required), the prerequisite for Hotpatch: VBS runs from the first boot of every VM made from the gold. No effect on other images. Default off.")]
+    [bool]$HotpatchReady = $false,
 
     [Parameter(HelpMessage = "On client editions, bake the user policy suppressing the Getting Started / Windows Welcome Experience screen at logon into the Default user's profile. Enterprise and Education only - Pro ignores it. No effect on Server images. Default off.")]
     [bool]$SuppressWelcomeExperience = $false,
@@ -934,6 +939,12 @@ function Test-IsServerCoreImage {
         return $false
     }
     return ($name -notmatch "desktop")
+}
+
+function Test-IsServer2025Image {
+    param([string]$ImageName)
+
+    return ([string]$ImageName -match "Server 2025")
 }
 
 function Test-IsClientImage {
@@ -3847,6 +3858,7 @@ function Start-InteractiveConfiguration {
         [bool]$CurrentEnableRdp = $true,
         [bool]$CurrentEnablePing = $true,
         [bool]$CurrentSuppressServerManagerAtLogon = $false,
+        [bool]$CurrentHotpatchReady = $false,
         [bool]$CurrentSuppressWelcomeExperience = $false,
         [bool]$CurrentSuppressFirstSignInAnimation = $false,
         [bool]$CurrentDisableSpotlight = $false,
@@ -4092,6 +4104,7 @@ function Start-InteractiveConfiguration {
                     $editionsSummary = $summaryParts -join "; "
                     $buildHasServer = (@($selectedImageObjects | Where-Object { -not (Test-IsClientImage -ImageName $_.ImageName) })).Count -gt 0
                     $buildHasClient = (@($selectedImageObjects | Where-Object { Test-IsClientImage -ImageName $_.ImageName })).Count -gt 0
+                    $buildHasServer2025 = (@($selectedImageObjects | Where-Object { Test-IsServer2025Image -ImageName $_.ImageName })).Count -gt 0
                     # Anything that ships a browser: every client image, and Server with Desktop Experience.
                     $buildHasEdge = (@($selectedImageObjects | Where-Object { -not (Test-IsServerCoreImage -ImageName $_.ImageName) })).Count -gt 0
 
@@ -4180,6 +4193,11 @@ function Start-InteractiveConfiguration {
                 if ($buildHasServer) {
                     $featureItems += [PSCustomObject]@{ Id = "svrmgr"; Label = "Suppress Server Manager at logon"; Selected = $CurrentSuppressServerManagerAtLogon; Section = "Optional (Server)" }
                 }
+                # Server 2025 only: Hotpatch needs VBS running, and baked here it runs from the
+                # first boot of every VM made from the gold - no restart at provisioning.
+                if ($buildHasServer2025) {
+                    $featureItems += [PSCustomObject]@{ Id = "hotpatch"; Label = "Hotpatch ready (Virtualization-based Security on, Server 2025)"; Selected = $CurrentHotpatchReady; Section = "Optional (Server)" }
+                }
                 if ($buildHasClient) {
                     $featureItems += [PSCustomObject]@{ Id = "welcome"; Label = "Suppress Getting Started / Welcome Experience"; Selected = $CurrentSuppressWelcomeExperience; Section = "Optional (Client)"; ForcedBy = "cis:2"; ForcedNote = "on with CIS Level 2" }
                     $featureItems += [PSCustomObject]@{ Id = "signinanim"; Label = "Suppress first sign-in animation"; Selected = $CurrentSuppressFirstSignInAnimation; Section = "Optional (Client)" }
@@ -4208,6 +4226,7 @@ function Start-InteractiveConfiguration {
                     $enableRdp = $featureChoice -contains "rdp"
                     $enablePing = $featureChoice -contains "ping"
                     $suppressServerManager = $featureChoice -contains "svrmgr"
+                    $hotpatchReady = $featureChoice -contains "hotpatch"
                     $suppressWelcome = $featureChoice -contains "welcome"
                     $suppressSignInAnimation = $featureChoice -contains "signinanim"
                     $disableSpotlight = $featureChoice -contains "spotlight"
@@ -4282,6 +4301,9 @@ function Start-InteractiveConfiguration {
                     if ($buildHasServer) {
                         Write-FastfetchInfoRow -Label "suppress server mgr" -Value $(if ($suppressServerManager) { "Enabled" } else { "Disabled" }) -LabelWidth 24 -IndentWidth 2
                     }
+                    if ($buildHasServer2025) {
+                        Write-FastfetchInfoRow -Label "hotpatch ready"      -Value $(if ($hotpatchReady) { "Baked (VBS on)" } else { "Not baked" }) -LabelWidth 24 -IndentWidth 2
+                    }
                     if ($buildHasClient) {
                         Write-FastfetchInfoRow -Label "suppress welcome exp" -Value $(if ($suppressWelcome) { "Enabled" } else { "Disabled" }) -LabelWidth 24 -IndentWidth 2
                         Write-FastfetchInfoRow -Label "suppress signin anim" -Value $(if ($suppressSignInAnimation) { "Enabled" } else { "Disabled" }) -LabelWidth 24 -IndentWidth 2
@@ -4343,6 +4365,7 @@ function Start-InteractiveConfiguration {
         EnableRdp                    = $enableRdp
         EnablePing                   = $enablePing
         SuppressServerManagerAtLogon = $suppressServerManager
+        HotpatchReady                = [bool]$hotpatchReady
         SuppressWelcomeExperience    = $suppressWelcome
         SuppressFirstSignInAnimation = $suppressSignInAnimation
         DisableSpotlight             = $disableSpotlight
@@ -9919,6 +9942,34 @@ function Set-OfflineServerManagerPolicy {
     }
 }
 
+function Set-OfflineHotpatchReady {
+    # Hotpatch on Windows Server 2025 needs Virtualization-based Security running. The two
+    # values are Microsoft's documented switch: VBS on, Secure Boot required. Written into
+    # the gold they are there before the first boot, so a VM made from it starts VBS without
+    # the extra restart a first-boot write costs. A VM with Secure Boot off just runs without.
+    param([string]$MountRoot)
+
+    $systemHive = Join-Path -Path $MountRoot -ChildPath "Windows\System32\config\SYSTEM"
+    $hiveRoot = "HKLM\OfflineImageVbs"
+
+    Write-Log "Hotpatch ready: turning Virtualization-based Security on" -Tag "Run"
+    & reg.exe load $hiveRoot $systemHive | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to load offline SYSTEM hive for Hotpatch ready (exit $LASTEXITCODE)"
+    }
+
+    try {
+        $deviceGuard = "$hiveRoot\ControlSet001\Control\DeviceGuard"
+        foreach ($valueName in "EnableVirtualizationBasedSecurity", "RequirePlatformSecurityFeatures") {
+            & reg.exe add $deviceGuard /v $valueName /t REG_DWORD /d 1 /f | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "reg.exe add $valueName failed (exit $LASTEXITCODE)" }
+        }
+    }
+    finally {
+        Dismount-ImageHive -HiveRoot $hiveRoot
+    }
+}
+
 function Set-OfflineCloudContentUserPolicy {
     # CloudContent.admx lists these under User Configuration: Windows reads them from
     # HKCU only, and the same value under HKLM does nothing. So they go into the Default
@@ -10280,6 +10331,7 @@ function Set-OfflineImageCustomization {
         [bool]$EnableRdp = $true,
         [bool]$EnablePing = $true,
         [bool]$SuppressServerManagerAtLogon = $false,
+        [bool]$HotpatchReady = $false,
         [bool]$SuppressWelcomeExperience = $false,
         [bool]$SuppressFirstSignInAnimation = $false,
         [bool]$DisableSpotlight = $false,
@@ -10391,6 +10443,9 @@ function Set-OfflineImageCustomization {
         }
         elseif ($IsClient) {
             Write-Log "Client image - Server Manager suppression not applicable" -Tag "Debug"
+        }
+        if ($HotpatchReady) {
+            Set-OfflineHotpatchReady -MountRoot $mountRoot
         }
 
         if ($IsClient) {
@@ -10982,6 +11037,7 @@ function Invoke-ImageBuildPipeline {
         [bool]$EnableRdp = $true,
         [bool]$EnablePing = $true,
         [bool]$SuppressServerManagerAtLogon = $false,
+        [bool]$HotpatchReady = $false,
         [bool]$SuppressWelcomeExperience = $false,
         [bool]$SuppressFirstSignInAnimation = $false,
         [bool]$DisableSpotlight = $false,
@@ -11091,6 +11147,7 @@ function Invoke-ImageBuildPipeline {
             -RemovePantherUnattend:$removePanther -IsClient $isClient -IsServerCore $isServerCore `
             -EnableRdp $EnableRdp -EnablePing $EnablePing `
             -SuppressServerManagerAtLogon $SuppressServerManagerAtLogon `
+            -HotpatchReady $HotpatchReady `
             -SuppressWelcomeExperience $SuppressWelcomeExperience `
             -SuppressFirstSignInAnimation $SuppressFirstSignInAnimation `
             -DisableSpotlight $DisableSpotlight `
@@ -11166,6 +11223,7 @@ if ($needsInteractive) {
         -CurrentVhdSizeGB $VhdSizeGB -CurrentVhdSizeIsVolume $VhdSizeIsVolume -CurrentVhdType $VhdType -CurrentOutputDirectory $OutputDirectory `
         -CurrentEnableRdp $EnableRdp -CurrentEnablePing $EnablePing `
         -CurrentSuppressServerManagerAtLogon $SuppressServerManagerAtLogon `
+        -CurrentHotpatchReady $HotpatchReady `
         -CurrentSuppressWelcomeExperience $SuppressWelcomeExperience `
         -CurrentSuppressFirstSignInAnimation $SuppressFirstSignInAnimation `
         -CurrentDisableSpotlight $DisableSpotlight `
@@ -11210,6 +11268,7 @@ if ($needsInteractive) {
     $EnableRdp = $config.EnableRdp
     $EnablePing = $config.EnablePing
     $SuppressServerManagerAtLogon = $config.SuppressServerManagerAtLogon
+    $HotpatchReady = $config.HotpatchReady
     $SuppressWelcomeExperience = $config.SuppressWelcomeExperience
     $SuppressFirstSignInAnimation = $config.SuppressFirstSignInAnimation
     $DisableSpotlight = $config.DisableSpotlight
@@ -11331,9 +11390,11 @@ Write-Log ("Disk: {0:N2} GB {1} - C: {2:N2} GB, recovery partition {3:N0} GB" -f
 $runHasClient = $false
 $runHasServer = $false
 $runHasEdge = $false
+$runHasServer2025 = $false
 foreach ($index in $buildIndexes) {
     $match = $availableImages | Where-Object { $_.ImageIndex -eq $index } | Select-Object -First 1
     if ($null -eq $match) { continue }
+    if (Test-IsServer2025Image -ImageName $match.ImageName) { $runHasServer2025 = $true }
     if (Test-IsClientImage -ImageName $match.ImageName) { $runHasClient = $true } else { $runHasServer = $true }
     if (-not (Test-IsServerCoreImage -ImageName $match.ImageName)) { $runHasEdge = $true }
 }
@@ -11342,6 +11403,7 @@ $bakeOptionLines = @(
     @{ Applies = $true;         On = $EnableRdp;                    Text = "Remote Desktop: enabled";                Off = "Remote Desktop: not enabled" }
     @{ Applies = $true;         On = $EnablePing;                   Text = "Ping: allowed";                          Off = "Ping: not allowed" }
     @{ Applies = $runHasServer; On = $SuppressServerManagerAtLogon; Text = "Server Manager at logon: suppressed";    Off = "Server Manager at logon: not suppressed" }
+    @{ Applies = $runHasServer2025; On = $HotpatchReady;            Text = "Hotpatch ready: Virtualization-based Security on (Server 2025)"; Off = "Hotpatch ready: not baked" }
     @{ Applies = $runHasClient; On = $SuppressWelcomeExperience;    Text = "Welcome experience: suppressed";         Off = "Welcome experience: not suppressed" }
     @{ Applies = $runHasClient; On = $SuppressFirstSignInAnimation; Text = "First sign-in animation: suppressed";    Off = "First sign-in animation: not suppressed" }
     @{ Applies = $runHasClient; On = $DisableSpotlight;             Text = "Windows Spotlight: turned off";          Off = "Windows Spotlight: left to Windows" }
@@ -11461,6 +11523,7 @@ foreach ($buildSpec in $buildSpecs) {
     $goldBlockSignIn = $BlockSignInInputMethods -or $cisLevel2
     $goldDisableSpotlight = $DisableSpotlight -or $cisLevel2
     $goldSuppressWelcome = $SuppressWelcomeExperience -or $cisLevel2
+    $goldHotpatchReady = $HotpatchReady -and (Test-IsServer2025Image -ImageName $imageInfo.ImageName)
 
     $ok = Invoke-ImageBuildPipeline -VhdPath $vhdPath -ImageIndex $imageIndex `
         -ImageName $imageInfo.ImageName -WimPath $wimPath -Target $Target `
@@ -11468,6 +11531,7 @@ foreach ($buildSpec in $buildSpecs) {
         -TimeZone $TimeZone -VhdSizeGB $VhdSizeGB -VhdType $VhdType -Generalize $generalize `
         -EnableRdp $EnableRdp -EnablePing $EnablePing `
         -SuppressServerManagerAtLogon $SuppressServerManagerAtLogon `
+        -HotpatchReady $goldHotpatchReady `
         -SuppressWelcomeExperience $goldSuppressWelcome `
         -SuppressFirstSignInAnimation $SuppressFirstSignInAnimation `
         -DisableSpotlight $goldDisableSpotlight `
@@ -11498,6 +11562,7 @@ foreach ($buildSpec in $buildSpecs) {
     }
     else {
         $bakeOptions["suppressServerManagerAtLogon"] = [bool]$SuppressServerManagerAtLogon
+        if (Test-IsServer2025Image -ImageName $imageInfo.ImageName) { $bakeOptions["hotpatchReady"] = [bool]$goldHotpatchReady }
     }
     $manifest = New-WindowsGoldManifest -ImageId $goldImageId -ImageName $imageInfo.ImageName `
         -ImageIndex $imageIndex -Build ([string]$imageBuilds[$imageIndex].Version) -SourceMedia $sourceMedia `
