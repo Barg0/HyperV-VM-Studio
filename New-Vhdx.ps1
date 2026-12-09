@@ -9348,7 +9348,10 @@ function Install-WindowsRecoveryEnvironment {
                 [pscustomobject]@{ Name = "host"; Path = (Join-Path -Path $env:SystemRoot -ChildPath "System32\reagentc.exe") },
                 [pscustomobject]@{ Name = "image"; Path = (Join-Path -Path $OsRoot -ChildPath "System32\reagentc.exe") })) {
             if (-not (Test-Path -LiteralPath $candidate.Path)) { continue }
-            $output = & $candidate.Path /Setreimage /Path $target /Target $OsRoot 2>&1
+            # Under "Stop", Windows PowerShell turns reagentc's first stderr line into a
+            # terminating error, and the other copy never gets its turn (seen on a Server
+            # 2022 host older than its ISO: "Windows RE is already enabled").
+            $output = & { $ErrorActionPreference = "Continue"; & $candidate.Path /Setreimage /Path $target /Target $OsRoot 2>&1 }
             if ($LASTEXITCODE -eq 0) {
                 Write-Log "WinRE registered on the recovery partition ($($candidate.Name) reagentc)" -Tag "Ok"
                 $registered = $true
