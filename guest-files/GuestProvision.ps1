@@ -850,8 +850,22 @@ function Connect-GuestProvisionAzureArc {
                     }
                 }
                 $body = @{ location = $location; properties = $properties } | ConvertTo-Json -Depth 6
-                $null = Invoke-RestMethod -Method Put -Uri $uri -Headers @{ Authorization = "Bearer $token" } `
-                    -ContentType "application/json" -Body $body -ErrorAction Stop
+                # Seconds after the connect Azure can answer 500 (HCRP500) - the machine
+                # resource is there but not settled. A 5xx is retried; a 4xx is an answer.
+                for ($try = 1; ; $try++) {
+                    try {
+                        $null = Invoke-RestMethod -Method Put -Uri $uri -Headers @{ Authorization = "Bearer $token" } `
+                            -ContentType "application/json" -Body $body -ErrorAction Stop
+                        break
+                    }
+                    catch {
+                        $status = 0
+                        try { $status = [int]$_.Exception.Response.StatusCode } catch { }
+                        if ($status -lt 500 -or $try -ge 4) { throw }
+                        Write-Log "Azure benefits / Hotpatch: licence profile answered $status - retrying in $(30 * $try)s (attempt $try/4)" -Tag "Warn"
+                        Start-Sleep -Seconds (30 * $try)
+                    }
+                }
                 if ($attest) { $state.arc.softwareAssurance = "attested"; Write-Log "Azure benefits: Software Assurance attested" -Tag "Ok" }
                 if ($enrol) { $state.arc.hotpatch = "enrolled"; Write-Log "Hotpatch: enrolled in Azure Arc" -Tag "Ok" }
             }

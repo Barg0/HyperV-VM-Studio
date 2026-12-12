@@ -6468,8 +6468,15 @@ function Connect-HostContextAzureArc {
                 }
                 $payload = @{ location = $arc.location; properties = $properties } | ConvertTo-Json -Depth 6
                 $what = @($(if ($attest) { "Software Assurance attested" }), $(if ($enrol) { "Hotpatch enrolled" }) | Where-Object { $_ }) -join ", "
-                $reply = Invoke-AzRestMethod -Method PUT -Payload $payload -Path ("/subscriptions/$($arc.subscriptionId)/resourceGroups/$($arc.resourceGroup)" +
-                    "/providers/Microsoft.HybridCompute/machines/$arcResourceName/licenseProfiles/default?api-version=2023-10-03-preview") -ErrorAction Stop
+                # Seconds after the connect Azure can answer 500 (HCRP500) - the machine
+                # resource is there but not settled. A 5xx is retried; a 4xx is an answer.
+                for ($try = 1; ; $try++) {
+                    $reply = Invoke-AzRestMethod -Method PUT -Payload $payload -Path ("/subscriptions/$($arc.subscriptionId)/resourceGroups/$($arc.resourceGroup)" +
+                        "/providers/Microsoft.HybridCompute/machines/$arcResourceName/licenseProfiles/default?api-version=2023-10-03-preview") -ErrorAction Stop
+                    if ($reply.StatusCode -lt 500 -or $try -ge 4) { break }
+                    Write-Log "Azure licence profile for '$arcResourceName' answered $($reply.StatusCode) - retrying in $(30 * $try)s (attempt $try/4)" -Tag "Warn"
+                    Start-Sleep -Seconds (30 * $try)
+                }
                 if ($reply.StatusCode -ge 200 -and $reply.StatusCode -lt 300) {
                     Write-Log "Azure licence profile for '$arcResourceName': $what" -Tag "Ok"
                 }
