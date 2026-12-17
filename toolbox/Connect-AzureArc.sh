@@ -49,7 +49,7 @@ fi
 
 # --- connect --------------------------------------------------------------
 # The secret goes through a 0600 --config file, never the command line: arguments are visible in /proc.
-config=$(mktemp)                       # mktemp creates 0600
+config=$(mktemp --suffix=.json)       # 0600; azcmagent picks the parser by extension and fails with AZCM0019 without one
 trap 'rm -f "$config"' EXIT
 json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 cat > "$config" <<EOF
