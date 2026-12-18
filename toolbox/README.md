@@ -11,11 +11,13 @@ in the project root get a lab *created*; these keep it healthy afterwards.
 | `New-RecoveryPartition.ps1` | Run **inside** a Windows machine: gives a C: that fills the disk the recovery partition it lacks. Grow the VM's disk by 2 GB on the host first; the script finds the free space behind C:, creates the partition there and moves WinRE onto it. C: is never shrunk. For VMs built from golds made before golds had one |
 | `Enable-HotpatchReady.ps1` | Run **inside** a Windows Server 2025: turns on Virtualization-based Security, the prerequisite for Hotpatch, on a VM from a gold baked without *Hotpatch ready*. Needs Secure Boot; VBS runs from the next restart (`-Restart` does it). Hotpatch itself is then enabled in Azure Arc |
 | `Repair-VmPlacement.ps1` | Find VMs whose files are not where the studio puts them and move them into place, per VM. On a failover cluster: every node's VMs, clustered ones included, each part kept on the Cluster Shared Volume it is on (`<volume>\vms`, `<volume>\vhd`), Defender exclusions set, a Balance mode that evens out the volumes, a Move mode that takes picked VMs from one volume to another, and a Nodes mode that spreads the running VMs over the nodes by live migration |
+| `Set-OptionalFeatures.ps1` | Run **inside** a Windows machine: detects client, server, Server Core and Server 2025, and offers the *Recommended & optional features* of `New-Vhdx.ps1` that fit it, in the same menu. A ticked row writes into the running machine what the bake writes into a gold; an unticked row is left as it is. On a client there is one more row, *Remove built-in apps*, which takes the preinstalled Store apps listed at the top of the script's own section off for every user. One file, nothing else needed. No CIS |
 | `Connect-AzureArc.sh` | Run **inside** a Linux machine, as root: detects the distro, installs the Connected Machine agent and onboards the machine to Azure Arc with a service principal. Tenant, subscription, resource group, location and the service principal are values at the top of the script. Refuses Fedora and Arch, which the agent does not support |
 
 All of them run elevated on the Hyper-V host and use the same arrow-key console menus as
-the build scripts - except `New-RecoveryPartition.ps1` and `Enable-HotpatchReady.ps1`, which
-run elevated inside the Windows machine they change. All are entirely optional.
+the build scripts - except `New-RecoveryPartition.ps1`, `Enable-HotpatchReady.ps1` and
+`Set-OptionalFeatures.ps1`, which run elevated inside the Windows machine they change, and
+`Connect-AzureArc.sh`, which runs as root inside a Linux machine. All are entirely optional.
 
 ```powershell
 # From the project root
